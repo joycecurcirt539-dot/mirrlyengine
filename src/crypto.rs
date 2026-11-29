@@ -100,6 +100,7 @@ pub fn proto_tag_to_type(proto: u32) -> i32 {
 pub struct MsgSplitter {
     proto_type: i32,
     plain_buf: Vec<u8>,
+    read_pos: usize,
     disabled: bool,
 }
 
@@ -108,15 +109,104 @@ impl MsgSplitter {
         MsgSplitter {
             proto_type: proto_tag_to_type(proto),
             plain_buf: Vec::new(),
+            read_pos: 0,
             disabled: false,
         }
     }
 
-    /// Processes incoming encrypted chunk from client socket:
-    /// 1. Decrypts chunk with client decryptor (in-place).
-    /// 2. Buffers plaintext and parses MTProto discrete packet frames.
+    /// Processes incoming encrypted chunk in-place from client socket:
+    /// 1. Decrypts chunk with client decryptor (in-place, zero allocation).
+    /// 2. Parses MTProto discrete packet frames directly from `chunk` when no partial remainder
+    ///    is buffered, or via `plain_buf` with cursor advancing (avoiding `Vec::drain` shifts).
     /// 3. Re-encrypts each complete discrete packet with upstream encryptor.
     /// 4. Returns vector of encrypted discrete frames ready for WebSocket transmission.
+    pub fn process_in_place(
+        &mut self,
+        chunk: &mut [u8],
+        clt_dec: &mut TrackedStream,
+        tg_enc: &mut TrackedStream,
+    ) -> Vec<Vec<u8>> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+
+        clt_dec.xor(chunk);
+
+        if self.disabled {
+            tg_enc.xor(chunk);
+            return vec![chunk.to_vec()];
+        }
+
+        // Fast path: no unframed trailing bytes buffered from previous reads -> slice directly out of `chunk`.
+        if self.read_pos == self.plain_buf.len() {
+            if !self.plain_buf.is_empty() {
+                self.plain_buf.clear();
+            }
+            self.read_pos = 0;
+
+            let mut parts: Vec<Vec<u8>> = Vec::new();
+            let mut offset = 0usize;
+            while offset < chunk.len() {
+                let rem = &mut chunk[offset..];
+                let pkt_len = next_packet_len_slice(self.proto_type, rem);
+                if pkt_len < 0 {
+                    self.plain_buf.extend_from_slice(rem);
+                    break;
+                }
+                if pkt_len <= 0 || pkt_len > MAX_MTPROTO_PACKET_LEN {
+                    self.disabled = true;
+                    tg_enc.xor(rem);
+                    parts.push(rem.to_vec());
+                    break;
+                }
+                let pkt_len = pkt_len as usize;
+                let pkt = &mut rem[..pkt_len];
+                tg_enc.xor(pkt);
+                parts.push(pkt.to_vec());
+                offset += pkt_len;
+            }
+            return parts;
+        }
+
+        // Slow path: append to existing buffered partial tail and advance `read_pos` cursor in O(1).
+        self.plain_buf.extend_from_slice(chunk);
+
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        while self.read_pos < self.plain_buf.len() {
+            let pkt_len = next_packet_len_slice(self.proto_type, &self.plain_buf[self.read_pos..]);
+            if pkt_len < 0 {
+                // Need more bytes to complete current packet frame
+                break;
+            }
+            if pkt_len <= 0 || pkt_len > MAX_MTPROTO_PACKET_LEN {
+                // Unknown/invalid format or packet exceeding limit: disable splitter and pass through
+                self.disabled = true;
+                let mut remaining = self.plain_buf[self.read_pos..].to_vec();
+                self.plain_buf.clear();
+                self.read_pos = 0;
+                tg_enc.xor(&mut remaining);
+                parts.push(remaining);
+                return parts;
+            }
+            let pkt_len = pkt_len as usize;
+            let mut packet = self.plain_buf[self.read_pos..self.read_pos + pkt_len].to_vec();
+            self.read_pos += pkt_len;
+            tg_enc.xor(&mut packet);
+            parts.push(packet);
+        }
+
+        if self.read_pos >= self.plain_buf.len() {
+            self.plain_buf.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= 32 * 1024 {
+            self.plain_buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+
+        parts
+    }
+
+    /// Processes incoming encrypted chunk from client socket (delegates to [`Self::process_in_place`]).
     pub fn process(
         &mut self,
         chunk: &[u8],
@@ -126,102 +216,71 @@ impl MsgSplitter {
         if chunk.is_empty() {
             return Vec::new();
         }
-
         let mut decrypted = chunk.to_vec();
-        clt_dec.xor(&mut decrypted);
-
-        if self.disabled {
-            tg_enc.xor(&mut decrypted);
-            return vec![decrypted];
-        }
-
-        self.plain_buf.extend_from_slice(&decrypted);
-
-        let mut parts: Vec<Vec<u8>> = Vec::new();
-        while !self.plain_buf.is_empty() {
-            let pkt_len = self.next_packet_len();
-            if pkt_len < 0 {
-                // Need more bytes to complete current packet frame
-                break;
-            }
-            if pkt_len <= 0 || pkt_len > MAX_MTPROTO_PACKET_LEN {
-                // Unknown/invalid format or packet exceeding limit: disable splitter and pass through
-                self.disabled = true;
-                let mut remaining = std::mem::take(&mut self.plain_buf);
-                tg_enc.xor(&mut remaining);
-                parts.push(remaining);
-                break;
-            }
-            let pkt_len = pkt_len as usize;
-            if self.plain_buf.len() < pkt_len {
-                break;
-            }
-            let mut packet: Vec<u8> = self.plain_buf.drain(..pkt_len).collect();
-            tg_enc.xor(&mut packet);
-            parts.push(packet);
-        }
-
-        parts
+        self.process_in_place(&mut decrypted, clt_dec, tg_enc)
     }
 
     /// Flushes any pending un-framed plaintext buffer (e.g. at end of stream).
     pub fn flush(&mut self, tg_enc: &mut TrackedStream) -> Vec<Vec<u8>> {
-        if self.plain_buf.is_empty() {
+        if self.read_pos >= self.plain_buf.len() {
+            self.plain_buf.clear();
+            self.read_pos = 0;
             return Vec::new();
         }
-        let mut tail = std::mem::take(&mut self.plain_buf);
+        let mut tail = self.plain_buf[self.read_pos..].to_vec();
+        self.plain_buf.clear();
+        self.read_pos = 0;
         tg_enc.xor(&mut tail);
         vec![tail]
     }
+}
 
-    fn next_packet_len(&self) -> i64 {
-        if self.plain_buf.is_empty() {
-            return -1;
-        }
-        match self.proto_type {
-            PROTO_ABRIDGED => {
-                let first = self.plain_buf[0];
-                let header_len;
-                let payload_len;
-                if first == 0x7F || first == 0xFF {
-                    if self.plain_buf.len() < 4 {
-                        return -1;
-                    }
-                    payload_len = ((self.plain_buf[1] as i64)
-                        | ((self.plain_buf[2] as i64) << 8)
-                        | ((self.plain_buf[3] as i64) << 16))
-                        * 4;
-                    header_len = 4;
-                } else {
-                    payload_len = ((first & 0x7F) as i64) * 4;
-                    header_len = 1;
-                }
-                if payload_len <= 0 || payload_len > MAX_MTPROTO_PACKET_LEN {
-                    return 0;
-                }
-                let pkt_len = header_len + payload_len;
-                if (self.plain_buf.len() as i64) < pkt_len {
+fn next_packet_len_slice(proto_type: i32, slice: &[u8]) -> i64 {
+    if slice.is_empty() {
+        return -1;
+    }
+    match proto_type {
+        PROTO_ABRIDGED => {
+            let first = slice[0];
+            let header_len;
+            let payload_len;
+            if first == 0x7F || first == 0xFF {
+                if slice.len() < 4 {
                     return -1;
                 }
-                pkt_len
+                payload_len = ((slice[1] as i64)
+                    | ((slice[2] as i64) << 8)
+                    | ((slice[3] as i64) << 16))
+                    * 4;
+                header_len = 4;
+            } else {
+                payload_len = ((first & 0x7F) as i64) * 4;
+                header_len = 1;
             }
-            PROTO_INTERMEDIATE | PROTO_PADDED_INTERMEDIATE => {
-                if self.plain_buf.len() < 4 {
-                    return -1;
-                }
-                let payload_len =
-                    (LittleEndian::read_u32(&self.plain_buf[..4]) & 0x7FFFFFFF) as i64;
-                if payload_len <= 0 || payload_len > MAX_MTPROTO_PACKET_LEN {
-                    return 0;
-                }
-                let pkt_len = 4 + payload_len;
-                if (self.plain_buf.len() as i64) < pkt_len {
-                    return -1;
-                }
-                pkt_len
+            if payload_len <= 0 || payload_len > MAX_MTPROTO_PACKET_LEN {
+                return 0;
             }
-            _ => 0,
+            let pkt_len = header_len + payload_len;
+            if (slice.len() as i64) < pkt_len {
+                return -1;
+            }
+            pkt_len
         }
+        PROTO_INTERMEDIATE | PROTO_PADDED_INTERMEDIATE => {
+            if slice.len() < 4 {
+                return -1;
+            }
+            let payload_len = (LittleEndian::read_u32(&slice[..4]) & 0x7FFFFFFF) as i64;
+            if payload_len <= 0 || payload_len > MAX_MTPROTO_PACKET_LEN {
+                return 0;
+            }
+            let pkt_len = 4 + payload_len;
+            if (slice.len() as i64) < pkt_len {
+                return -1;
+            }
+            pkt_len
+        }
+        _ => 0,
     }
 }
 
@@ -463,5 +522,54 @@ mod tests {
         let mut rec = received_frames[0].clone();
         tg_server_side.xor(&mut rec);
         assert_eq!(rec, pkt);
+    }
+
+    #[test]
+    fn test_msg_splitter_in_place_multi_frame_and_partial_tail() {
+        let key_clt = [0x91u8; 32];
+        let iv_clt = [0x82u8; 16];
+        let key_tg = [0x73u8; 32];
+        let iv_tg = [0x64u8; 16];
+
+        let mut clt_client_side = new_aes_ctr(&key_clt, &iv_clt);
+        let mut clt_proxy_side = new_aes_ctr(&key_clt, &iv_clt);
+        let mut tg_proxy_side = new_aes_ctr(&key_tg, &iv_tg);
+        let mut tg_server_side = new_aes_ctr(&key_tg, &iv_tg);
+
+        let mut pkt1 = vec![0u8; 4 + 32];
+        LittleEndian::write_u32(&mut pkt1[0..4], 32);
+        pkt1[4..].fill(0xA1);
+
+        let mut pkt2 = vec![0u8; 4 + 48];
+        LittleEndian::write_u32(&mut pkt2[0..4], 48);
+        pkt2[4..].fill(0xB2);
+
+        let mut raw_stream = Vec::new();
+        raw_stream.extend_from_slice(&pkt1);
+        raw_stream.extend_from_slice(&pkt2);
+        let mut cipher = raw_stream.clone();
+        clt_client_side.xor(&mut cipher);
+
+        let mut splitter = MsgSplitter::new(0xDDDDDDDD);
+        let mut out_frames = Vec::new();
+
+        // First chunk ends mid-way through pkt2 -> hits fast path + leaves tail in plain_buf
+        let split_at = pkt1.len() + 10;
+        let mut first = cipher[..split_at].to_vec();
+        out_frames.extend(splitter.process_in_place(&mut first, &mut clt_proxy_side, &mut tg_proxy_side));
+
+        // Second chunk finishes pkt2 -> hits slow path + drains plain_buf back to read_pos == 0
+        let mut second = cipher[split_at..].to_vec();
+        out_frames.extend(splitter.process_in_place(&mut second, &mut clt_proxy_side, &mut tg_proxy_side));
+        out_frames.extend(splitter.flush(&mut tg_proxy_side));
+
+        assert_eq!(out_frames.len(), 2);
+        let mut d1 = out_frames[0].clone();
+        tg_server_side.xor(&mut d1);
+        assert_eq!(d1, pkt1);
+
+        let mut d2 = out_frames[1].clone();
+        tg_server_side.xor(&mut d2);
+        assert_eq!(d2, pkt2);
     }
 }

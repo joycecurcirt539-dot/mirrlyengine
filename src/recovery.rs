@@ -493,12 +493,23 @@ pub fn order_socket_addrs_for_host(
     }
 }
 
+pub fn reset_tls_fingerprint_epoch() {
+    TLS_RECOVERY_EPOCH.store(0, Ordering::Relaxed);
+}
+
 pub fn effective_tls_fingerprint() -> &'static str {
-    match TLS_RECOVERY_EPOCH.load(Ordering::Relaxed) % 3 {
-        1 => "firefox",
-        2 => "safari",
-        _ => "chrome",
+    let base = crate::config::get_tls_fingerprint_profile();
+    let epoch = TLS_RECOVERY_EPOCH.load(Ordering::Relaxed);
+    if epoch == 0 {
+        return base;
     }
+    const RING: [&str; 3] = ["chrome", "firefox", "safari"];
+    let start = match base {
+        "firefox" => 1,
+        "safari" | "ios" => 2,
+        _ => 0,
+    };
+    RING[(start + (epoch as usize)) % RING.len()]
 }
 
 #[cfg(test)]
@@ -521,7 +532,9 @@ mod tests {
 
     #[test]
     fn test_broken_ipv6_rapid_demotion_only_for_specific_path() {
-        let gen = 1;
+        let _guard = crate::config::FlowsealPerDcTestGuard::acquire();
+        set_ipv6_only_network(false);
+        let gen = 301;
         let host_a = "worker1.pages.dev";
         let host_b = "worker2.pages.dev";
         let ipv6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)), 443);
@@ -545,6 +558,8 @@ mod tests {
 
     #[test]
     fn test_new_network_generation_does_not_inherit_permanent_ban() {
+        let _guard = crate::config::FlowsealPerDcTestGuard::acquire();
+        set_ipv6_only_network(false);
         let gen1 = 201;
         let gen2 = 202;
         let host = "worker-ban-test.pages.dev";
@@ -564,6 +579,7 @@ mod tests {
 
     #[test]
     fn test_ipv6_only_prioritizes_ipv6_first() {
+        let _guard = crate::config::FlowsealPerDcTestGuard::acquire();
         let gen = 10;
         let host = "dualstack.example.com";
         let ipv6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)), 443);
@@ -584,5 +600,24 @@ mod tests {
     fn test_ipv4_literal_unreachable_on_ipv6_only_action() {
         let action = action_for_cause(RecoveryCause::Ipv4LiteralUnreachableIpv6Only);
         assert_eq!(action, RecoveryAction::TryNextFamilyOrIp);
+    }
+
+    #[test]
+    fn test_effective_tls_fingerprint_respects_configured_profile_and_rotates_on_recovery() {
+        let prev_profile = crate::config::get_tls_fingerprint_profile();
+        let prev_epoch = TLS_RECOVERY_EPOCH.load(Ordering::Relaxed);
+
+        crate::config::set_tls_fingerprint_profile("firefox");
+        reset_tls_fingerprint_epoch();
+        assert_eq!(effective_tls_fingerprint(), "firefox");
+
+        TLS_RECOVERY_EPOCH.store(1, Ordering::Relaxed);
+        assert_eq!(effective_tls_fingerprint(), "safari");
+
+        TLS_RECOVERY_EPOCH.store(2, Ordering::Relaxed);
+        assert_eq!(effective_tls_fingerprint(), "chrome");
+
+        crate::config::set_tls_fingerprint_profile(prev_profile);
+        TLS_RECOVERY_EPOCH.store(prev_epoch, Ordering::Relaxed);
     }
 }

@@ -146,6 +146,14 @@ impl TlsObservabilityTracker {
         }
     }
 
+    fn prune_old_generations(&mut self, current_gen: u64) {
+        if self.hosts.len() <= 64 {
+            return;
+        }
+        self.hosts
+            .retain(|&(_, gen), _| gen.saturating_add(3) >= current_gen);
+    }
+
     pub fn record_success(
         &mut self,
         hostname: &str,
@@ -159,6 +167,7 @@ impl TlsObservabilityTracker {
             .entry(key)
             .or_insert_with(|| TlsHostStats::new(hostname.to_string(), network_generation));
         entry.record_success(kind, duration_ms);
+        self.prune_old_generations(network_generation);
     }
 
     pub fn record_failure(
@@ -174,6 +183,7 @@ impl TlsObservabilityTracker {
             .entry(key)
             .or_insert_with(|| TlsHostStats::new(hostname.to_string(), network_generation));
         entry.record_failure(duration_ms, error_msg);
+        self.prune_old_generations(network_generation);
     }
 
     pub fn get_stats_for_host(

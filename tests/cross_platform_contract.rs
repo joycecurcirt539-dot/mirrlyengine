@@ -6,11 +6,12 @@ use mirrlyengine::network_profile::NetworkProfile;
 use mirrlyengine::ws::{connect_outbound_tcp, set_client_sock_opts, set_sock_opts};
 use mirrlyengine::{
     FreeString, GetLastStartError, GetMtprotoListenPort, GetSecretWithPrefix, GetSocks5ListenPort,
-    GetStatsJson, GetUsefulRxSliJson, IsSocks5Optimistic, IsTlsEnabled, IsTlsRecordPaddingEnabled,
-    PingHost, PingWorker, SetLogCallback, SetMaxSocketBufferCeiling, SetNetworkProfileJson,
-    SetRuntimeWorkerThreads, SetSecret, SetSocketBufferSizes, SetSocks5Optimistic, SetTcpNoDelay,
-    SetTlsEnabled, SetTlsRecordPaddingEnabled, StartProxy, StartSocks5Proxy, StopMtprotoProxy,
-    StopProxy, StopSocks5Proxy,
+    GetStatsJson, GetTlsFingerprintProfile, GetUsefulRxSliJson, IsSocks5Optimistic, IsTlsEnabled,
+    IsTlsRecordPaddingEnabled, PingHost, PingWorker, SetLogCallback, SetMaxSocketBufferCeiling,
+    SetNetworkProfileJson, SetRuntimeWorkerThreads, SetSecret, SetSocketBufferSizes,
+    SetSocks5Auth, SetSocks5Optimistic, SetTcpNoDelay, SetTlsEnabled, SetTlsFingerprintProfile,
+    SetTlsRecordPaddingEnabled, StartProxy, StartSocks5Proxy, StopMtprotoProxy, StopProxy,
+    StopSocks5Proxy,
 };
 use parking_lot::Mutex;
 use std::ffi::{CStr, CString};
@@ -132,10 +133,18 @@ fn log_callback_receives_engine_logs_and_unregisters_cleanly() {
         sink.lock().push((level, text));
     }
 
+    struct LogCallbackResetGuard;
+    impl Drop for LogCallbackResetGuard {
+        fn drop(&mut self) {
+            unsafe { SetLogCallback(None, std::ptr::null_mut()) };
+        }
+    }
+
     let logs: Mutex<Vec<(c_int, String)>> = Mutex::new(Vec::new());
     let ptr = (&logs as *const Mutex<Vec<(c_int, String)>>) as *mut c_void;
 
     unsafe { SetLogCallback(Some(capture_log), ptr) };
+    let _reset_guard = LogCallbackResetGuard;
     mirrlyengine::linfo!("cross-platform-test-info");
     mirrlyengine::lwarn!("cross-platform-test-warn");
     unsafe { SetLogCallback(None, std::ptr::null_mut()) };
@@ -481,5 +490,243 @@ fn get_secret_with_prefix_respects_tls_and_faketls_domain_and_flags() {
     assert_eq!(
         mirrlyengine::network_profile::get_profile().websocket_keep_alive_seconds,
         120
+    );
+}
+
+#[test]
+fn secret_validation_prevents_invalid_start_and_preserves_previous_secret() {
+    let _lock = FFI_TEST_LOCK.lock();
+    let _cleanup = ProxyCleanupGuard;
+
+    struct RestoreSecret {
+        prev_secret: String,
+        prev_domain: String,
+        prev_tls: c_int,
+    }
+    impl Drop for RestoreSecret {
+        fn drop(&mut self) {
+            *mirrlyengine::config::PROXY_SECRET.write() = self.prev_secret.clone();
+            *mirrlyengine::config::FAKETLS_DOMAIN.write() = self.prev_domain.clone();
+            SetTlsEnabled(self.prev_tls);
+        }
+    }
+    let _restore = RestoreSecret {
+        prev_secret: mirrlyengine::config::PROXY_SECRET.read().clone(),
+        prev_domain: mirrlyengine::config::FAKETLS_DOMAIN.read().clone(),
+        prev_tls: IsTlsEnabled(),
+    };
+
+    let read_secret = || -> String {
+        let ptr = GetSecretWithPrefix();
+        assert!(!ptr.is_null());
+        let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        unsafe { FreeString(ptr) };
+        s
+    };
+
+    // Simulate fresh unconfigured state
+    mirrlyengine::config::PROXY_SECRET.write().clear();
+    assert!(read_secret().is_empty());
+
+    let host = CString::new("127.0.0.1").unwrap();
+    let empty = CString::new("").unwrap();
+    assert_eq!(
+        unsafe { StartProxy(host.as_ptr(), 0, empty.as_ptr(), empty.as_ptr(), 0) },
+        -5
+    );
+    assert_eq!(GetMtprotoListenPort(), 0);
+
+    let bad = CString::new("not-a-valid-secret").unwrap();
+    assert_eq!(unsafe { SetSecret(bad.as_ptr()) }, -1);
+    let bad_ee_domain =
+        CString::new("ee0123456789abcdef0123456789abcdefzzzz").unwrap();
+    assert_eq!(unsafe { SetSecret(bad_ee_domain.as_ptr()) }, -1);
+    assert_eq!(unsafe { SetSecret(std::ptr::null()) }, -1);
+    assert!(read_secret().is_empty());
+
+    let valid_hex = "0123456789abcdef0123456789abcdef";
+    let c_valid = CString::new(valid_hex).unwrap();
+    assert_eq!(unsafe { SetSecret(c_valid.as_ptr()) }, 0);
+    SetTlsEnabled(0);
+    assert_eq!(read_secret(), format!("dd{valid_hex}"));
+
+    // Invalid secret passed to StartProxy must fail without starting listener or clobbering existing secret
+    assert_eq!(
+        unsafe { StartProxy(host.as_ptr(), 0, empty.as_ptr(), bad.as_ptr(), 0) },
+        -5
+    );
+    assert_eq!(GetMtprotoListenPort(), 0);
+    assert_eq!(read_secret(), format!("dd{valid_hex}"));
+}
+
+#[test]
+fn tls_fingerprint_profile_c_ffi_roundtrip_and_rejection() {
+    let _lock = FFI_TEST_LOCK.lock();
+    struct RestoreProfile(&'static str);
+    impl Drop for RestoreProfile {
+        fn drop(&mut self) {
+            mirrlyengine::config::set_tls_fingerprint_profile(self.0);
+        }
+    }
+    let _restore = RestoreProfile(mirrlyengine::config::get_tls_fingerprint_profile());
+
+    let read_fp = || -> String {
+        let ptr = GetTlsFingerprintProfile();
+        assert!(!ptr.is_null());
+        let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        unsafe { FreeString(ptr) };
+        s
+    };
+
+    let ff = CString::new("firefox").unwrap();
+    assert_eq!(unsafe { SetTlsFingerprintProfile(ff.as_ptr()) }, 0);
+    assert_eq!(read_fp(), "firefox");
+
+    let chrome124 = CString::new("chrome124").unwrap();
+    assert_eq!(unsafe { SetTlsFingerprintProfile(chrome124.as_ptr()) }, 0);
+    assert_eq!(read_fp(), "chrome");
+
+    let unknown = CString::new("unknown_fingerprint_xyz").unwrap();
+    assert_eq!(unsafe { SetTlsFingerprintProfile(unknown.as_ptr()) }, -1);
+    assert_eq!(read_fp(), "chrome");
+
+    let empty = CString::new("").unwrap();
+    assert_eq!(unsafe { SetTlsFingerprintProfile(empty.as_ptr()) }, -1);
+    assert_eq!(unsafe { SetTlsFingerprintProfile(std::ptr::null()) }, -1);
+}
+
+#[test]
+fn socks5_auth_failure_logs_no_credentials_or_lengths() {
+    let _lock = FFI_TEST_LOCK.lock();
+    let _cleanup = ProxyCleanupGuard;
+
+    unsafe extern "C" fn capture_log(
+        level: c_int,
+        message: *const c_char,
+        user_data: *mut c_void,
+    ) {
+        if message.is_null() || user_data.is_null() {
+            return;
+        }
+        let sink = &*(user_data as *const Mutex<Vec<(c_int, String)>>);
+        let text = CStr::from_ptr(message).to_string_lossy().into_owned();
+        sink.lock().push((level, text));
+    }
+
+    struct AuthCleanup;
+    impl Drop for AuthCleanup {
+        fn drop(&mut self) {
+            unsafe { SetLogCallback(None, std::ptr::null_mut()) };
+            let empty = CString::new("").unwrap();
+            unsafe { SetSocks5Auth(empty.as_ptr(), empty.as_ptr()) };
+        }
+    }
+    let _auth_cleanup = AuthCleanup;
+
+    let logs: Mutex<Vec<(c_int, String)>> = Mutex::new(Vec::new());
+    let ptr = (&logs as *const Mutex<Vec<(c_int, String)>>) as *mut c_void;
+    unsafe { SetLogCallback(Some(capture_log), ptr) };
+
+    let expected_user = "alice_secret_user";
+    let expected_pass = "very_secret_password_42";
+    let c_user = CString::new(expected_user).unwrap();
+    let c_pass = CString::new(expected_pass).unwrap();
+    unsafe { SetSocks5Auth(c_user.as_ptr(), c_pass.as_ptr()) };
+
+    let host = CString::new("127.0.0.1").unwrap();
+    assert_eq!(unsafe { StartSocks5Proxy(host.as_ptr(), 0, 0) }, 0);
+    let port = GetSocks5ListenPort();
+    assert!(port > 0);
+
+    let prev_failures = mirrlyengine::config::STATS
+        .socks5_auth_failures
+        .load(Ordering::Relaxed);
+
+    let mut stream = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    stream.write_all(&[0x05, 0x01, 0x02]).unwrap();
+    let mut method_sel = [0u8; 2];
+    stream.read_exact(&mut method_sel).unwrap();
+    assert_eq!(method_sel, [0x05, 0x02]);
+
+    let bad_user = b"wrong_bob_name";
+    let bad_pass = b"wrong_pw";
+    let mut auth_req = vec![0x01, bad_user.len() as u8];
+    auth_req.extend_from_slice(bad_user);
+    auth_req.push(bad_pass.len() as u8);
+    auth_req.extend_from_slice(bad_pass);
+    stream.write_all(&auth_req).unwrap();
+
+    let mut auth_rep = [0u8; 2];
+    stream.read_exact(&mut auth_rep).unwrap();
+    assert_eq!(auth_rep, [0x01, 0xFF]);
+    drop(stream);
+
+    unsafe { SetLogCallback(None, std::ptr::null_mut()) };
+    assert_eq!(
+        mirrlyengine::config::STATS
+            .socks5_auth_failures
+            .load(Ordering::Relaxed),
+        prev_failures + 1
+    );
+
+    let captured = logs.lock();
+    let mismatch_logs: Vec<&String> = captured
+        .iter()
+        .filter(|(_, msg)| msg.contains("SOCKS5 auth rejected"))
+        .map(|(_, msg)| msg)
+        .collect();
+    assert!(!mismatch_logs.is_empty(), "expected anonymized SOCKS5 auth failure warning");
+    for msg in mismatch_logs {
+        assert!(!msg.contains(expected_user), "expected username leaked: {msg}");
+        assert!(!msg.contains("wrong_bob_name"), "submitted username leaked: {msg}");
+        assert!(!msg.contains(expected_pass), "expected password leaked: {msg}");
+        assert!(!msg.contains("wrong_pw"), "submitted password leaked: {msg}");
+        assert!(!msg.contains("len="), "credential length leaked: {msg}");
+        assert!(msg.contains("failures="), "expected anonymized failure counter: {msg}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn protect_socket_callback_failure_aborts_connect_and_probers() {
+    use mirrlyengine::SetProtectSocketCallback;
+    let _lock = FFI_TEST_LOCK.lock();
+    extern "C" fn deny_protect(_fd: c_int) -> c_int {
+        0
+    }
+    struct RestoreProtect;
+    impl Drop for RestoreProtect {
+        fn drop(&mut self) {
+            unsafe { SetProtectSocketCallback(None) };
+        }
+    }
+    let _restore = RestoreProtect;
+    unsafe { SetProtectSocketCallback(Some(deny_protect)) };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let res = connect_outbound_tcp(&addr, std::time::Duration::from_millis(500)).await;
+    assert!(
+        matches!(res, Err(mirrlyengine::ws::WsError::Io(ref e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "expected PermissionDenied when protect callback returns 0, got {:?}",
+        res
+    );
+
+    let host = CString::new("127.0.0.1").unwrap();
+    let ping_ptr = unsafe { PingHost(host.as_ptr(), addr.port() as c_int, 500) };
+    let ping_json = unsafe { CStr::from_ptr(ping_ptr) }.to_string_lossy().into_owned();
+    unsafe { FreeString(ping_ptr) };
+    let ping_val: serde_json::Value = serde_json::from_str(&ping_json).unwrap();
+    assert_eq!(ping_val["success"], false);
+
+    // Listener must never have accepted an unprotected connection.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
     );
 }

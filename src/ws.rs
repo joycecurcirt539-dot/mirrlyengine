@@ -215,7 +215,14 @@ impl rustls::crypto::cipher::MessageEncrypter for PaddedTls13MessageEncrypter {
         seq: u64,
     ) -> Result<rustls::crypto::cipher::OutboundOpaqueMessage, rustls::Error> {
         let payload_len = msg.payload.len();
-        let pad_len = choose_tls13_record_pad(payload_len);
+        // Pad only the initial 8 TLS 1.3 application records (HTTP 101 WebSocket Upgrade +
+        // MTProto Obfuscated2 handshake + initial RPC frames) to defeat DPI length fingerprinting
+        // without burning CSPRNG syscalls and AEAD overhead on multi-megabyte media streams.
+        let pad_len = if seq < 8 {
+            choose_tls13_record_pad(payload_len)
+        } else {
+            0
+        };
         let inner_len = payload_len + 1 + pad_len;
         let total_len = inner_len + self.enc_key.algorithm().tag_len();
         let mut payload = rustls::crypto::cipher::PrefixedPayload::with_capacity(total_len);
@@ -366,7 +373,7 @@ fn tls_config_for_ws_path(path: &str, fingerprint: &str) -> Arc<ClientConfig> {
 pub enum FingerprintCapability {
     /// Native cipher suite ordering and TLS record profile (chrome, firefox, safari, ios, randomized)
     Supported,
-    /// Known browser alias mapped to Chrome cipher suites
+    /// Known browser alias mapped to a supported cipher suite profile
     Mapped,
     /// Unrecognized string safely falling back to Chrome profile without weakening security
     UnsupportedFallback,
@@ -381,13 +388,20 @@ pub fn classify_fingerprint(fp: &str) -> (&'static str, FingerprintCapability) {
         "randomized" => ("randomized", FingerprintCapability::Supported),
         "chrome" | "" => ("chrome", FingerprintCapability::Supported),
         "edge" | "360" | "qq" | "android" => ("chrome", FingerprintCapability::Mapped),
+        s if s.starts_with("chrome")
+            && s.len() > 6
+            && s[6..].chars().all(|c| c.is_ascii_digit()) =>
+        {
+            ("chrome", FingerprintCapability::Mapped)
+        }
         _ => ("chrome", FingerprintCapability::UnsupportedFallback),
     }
 }
 
 pub fn get_tls_config_for_fingerprint(fp: &str) -> Arc<ClientConfig> {
-    let lower = fp.trim().to_ascii_lowercase();
-    match lower.as_str() {
+    let trimmed = fp.trim();
+    let (canonical, capability) = classify_fingerprint(trimmed);
+    match canonical {
         "firefox" => TLS_CONFIG_FIREFOX.clone(),
         "safari" | "ios" => TLS_CONFIG_SAFARI.clone(),
         "randomized" => {
@@ -398,19 +412,22 @@ pub fn get_tls_config_for_fingerprint(fp: &str) -> Arc<ClientConfig> {
                 _ => TLS_CONFIG_SAFARI.clone(),
             }
         }
-        "chrome" | "" => TLS_CONFIG_CHROME.clone(),
-        "edge" | "360" | "qq" | "android" => {
-            crate::ldebug!(
-                "TLS fingerprint '{}' mapped to rustls Chrome cipher suites",
-                lower
-            );
-            TLS_CONFIG_CHROME.clone()
-        }
-        unsupported => {
-            crate::lwarn!(
-                "Unsupported TLS fingerprint '{}'; falling back to Chrome profile without altering security (uTLS Parrot extension simulation not supported)",
-                unsupported
-            );
+        _ => {
+            match capability {
+                FingerprintCapability::Mapped => {
+                    crate::ldebug!(
+                        "TLS fingerprint '{}' mapped to rustls Chrome cipher suites",
+                        trimmed.to_ascii_lowercase()
+                    );
+                }
+                FingerprintCapability::UnsupportedFallback => {
+                    crate::lwarn!(
+                        "Unsupported TLS fingerprint '{}'; falling back to Chrome profile without altering security (uTLS Parrot extension simulation not supported)",
+                        trimmed.to_ascii_lowercase()
+                    );
+                }
+                FingerprintCapability::Supported => {}
+            }
             TLS_CONFIG_CHROME.clone()
         }
     }
@@ -456,6 +473,13 @@ pub fn is_tls_client_hello_split_enabled() -> bool {
 pub fn set_tls_client_hello_split_enabled(enabled: bool) {
     TLS_CLIENT_HELLO_SPLIT_ENABLED.store(enabled, Ordering::Relaxed);
     crate::linfo!("TLS ClientHello TCP segmentation (split) enabled: {}", enabled);
+}
+
+#[inline]
+pub fn should_split_tls_sni(tls_sni: &str) -> bool {
+    crate::config::is_tls_split_all_domains_enabled()
+        || (is_tls_client_hello_split_enabled()
+            && (tls_sni.contains("workers.dev") || tls_sni.contains("pages.dev")))
 }
 
 pub fn get_effective_tls_config(fp: &str) -> Arc<ClientConfig> {
@@ -957,6 +981,30 @@ pub enum WsStream {
     Plain(TcpStream),
 }
 
+impl WsStream {
+    #[inline]
+    fn tcp_stream(&self) -> &TcpStream {
+        match self {
+            WsStream::Tls(s) => s.get_ref().0.get_ref(),
+            WsStream::Plain(s) => s,
+        }
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+fn extract_raw_sock(stream: &TcpStream) -> std::os::fd::RawFd {
+    use std::os::fd::AsRawFd;
+    stream.as_raw_fd()
+}
+
+#[cfg(windows)]
+#[inline]
+fn extract_raw_sock(stream: &TcpStream) -> std::os::windows::io::RawSocket {
+    use std::os::windows::io::AsRawSocket;
+    stream.as_raw_socket()
+}
+
 impl AsyncRead for WsStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -1004,7 +1052,12 @@ impl AsyncWrite for WsStream {
 pub struct RawWebSocket {
     reader: tokio::sync::Mutex<BufReader<tokio::io::ReadHalf<WsStream>>>,
     writer: tokio::sync::Mutex<tokio::io::WriteHalf<WsStream>>,
+    #[cfg(unix)]
+    raw_sock: std::os::fd::RawFd,
+    #[cfg(windows)]
+    raw_sock: std::os::windows::io::RawSocket,
     pub closed: AtomicBool,
+    closed_token: CancellationToken,
     buffered_payload: tokio::sync::Mutex<Option<Vec<u8>>>,
     pub early_data_sent: bool,
     pub flow_controlled: bool,
@@ -1033,7 +1086,13 @@ impl HeartbeatPolicy {
     pub fn effective() -> Self {
         let profile = crate::network_profile::get_profile();
         if profile.websocket_keep_alive_seconds > 0 {
-            let idle = Duration::from_secs(profile.websocket_keep_alive_seconds.clamp(15, 120));
+            let base = profile.websocket_keep_alive_seconds.clamp(15, 120);
+            let effective_secs = if !profile.screen_on || profile.power_save_mode {
+                base.max(60)
+            } else {
+                base
+            };
+            let idle = Duration::from_secs(effective_secs);
             return Self {
                 idle_before_ping: idle,
                 pong_deadline: Duration::from_secs((idle.as_secs() / 2).clamp(10, 25)),
@@ -1045,7 +1104,7 @@ impl HeartbeatPolicy {
                 pong_deadline: Duration::from_secs(20),
             },
             (false, false, _) => Self {
-                idle_before_ping: Duration::from_secs(45),
+                idle_before_ping: Duration::from_secs(60),
                 pong_deadline: Duration::from_secs(20),
             },
             (false, true, true) => Self {
@@ -1060,7 +1119,40 @@ impl HeartbeatPolicy {
     }
 }
 
+static HEARTBEAT_EPOCH: Lazy<Instant> = Lazy::new(Instant::now);
+
 impl RawWebSocket {
+    #[inline]
+    pub fn closed_token(&self) -> CancellationToken {
+        self.closed_token.clone()
+    }
+
+    fn refresh_tcp_keepalive(&self) {
+        if self.is_closed() {
+            return;
+        }
+        // SAFETY: `self.reader` and `self.writer` own both halves of `tokio::io::split(WsStream)`
+        // for the entire lifetime of `Self`, so `self.raw_sock` refers to a live open socket.
+        #[cfg(unix)]
+        unsafe {
+            let borrowed = std::os::fd::BorrowedFd::borrow_raw(self.raw_sock);
+            let sock_ref = socket2::SockRef::from(&borrowed);
+            apply_tcp_keepalive(&sock_ref);
+        }
+        #[cfg(windows)]
+        unsafe {
+            let borrowed = std::os::windows::io::BorrowedSocket::borrow_raw(self.raw_sock);
+            let sock_ref = socket2::SockRef::from(&borrowed);
+            apply_tcp_keepalive(&sock_ref);
+        }
+    }
+
+    #[inline]
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.closed_token.cancel();
+    }
+
     pub fn colo(&self) -> &str {
         &self.colo
     }
@@ -1121,38 +1213,41 @@ impl RawWebSocket {
         check_interval: Duration,
         jitter: bool,
     ) -> Result<(), WsError> {
+        if policy_override.is_none() {
+            self.refresh_tcp_keepalive();
+        }
         loop {
-            let delay = if jitter {
-                let base_ms = check_interval.as_millis().max(1) as u64;
-                let spread_ms = (base_ms / 5).max(1);
-                let offset = rand::random::<u64>() % (spread_ms * 2 + 1);
-                Duration::from_millis(base_ms + offset - spread_ms)
-            } else {
-                check_interval
-            };
-            tokio::select! {
-                _ = cancel.cancelled() => return Ok(()),
-                _ = tokio::time::sleep(delay) => {}
-            }
-
             if self.is_closed() {
+                self.closed_token.cancel();
                 return Err(WsError::Other("WebSocket closed".to_string()));
             }
 
             let policy = policy_override.unwrap_or_else(HeartbeatPolicy::effective);
             let now = Instant::now();
-            let action = {
+            let (action, next_wait) = {
                 let state = self.heartbeat.lock();
                 match state.awaiting_pong {
-                    Some((_, sent_at)) if now.duration_since(sent_at) >= policy.pong_deadline
-                        && now.duration_since(state.last_frame_activity) >= policy.pong_deadline => 2,
-                    Some(_) => 0,
-                    None if now.duration_since(state.last_frame_activity)
-                        >= policy.idle_before_ping =>
-                    {
-                        1
+                    Some((_, sent_at)) => {
+                        let elapsed_sent = now.saturating_duration_since(sent_at);
+                        let elapsed_rx = now.saturating_duration_since(state.last_frame_activity);
+                        if elapsed_sent >= policy.pong_deadline
+                            && elapsed_rx >= policy.pong_deadline
+                        {
+                            (2, Duration::ZERO)
+                        } else {
+                            let rem_sent = policy.pong_deadline.saturating_sub(elapsed_sent);
+                            let rem_rx = policy.pong_deadline.saturating_sub(elapsed_rx);
+                            (0, rem_sent.max(rem_rx))
+                        }
                     }
-                    None => 0,
+                    None => {
+                        let elapsed_rx = now.saturating_duration_since(state.last_frame_activity);
+                        if elapsed_rx >= policy.idle_before_ping {
+                            (1, Duration::ZERO)
+                        } else {
+                            (0, policy.idle_before_ping.saturating_sub(elapsed_rx))
+                        }
+                    }
                 }
             };
 
@@ -1162,18 +1257,65 @@ impl RawWebSocket {
                         _ = cancel.cancelled() => return Ok(()),
                         result = self.send_heartbeat_ping() => result?,
                     }
+                    continue;
                 }
                 2 => {
                     crate::recovery::record(
                         &self.recovery_scope,
                         crate::recovery::RecoveryCause::EstablishedStall,
                     );
-                    self.closed.store(true, Ordering::Relaxed);
+                    self.mark_closed();
                     return Err(WsError::Other(
                         "WebSocket heartbeat pong deadline exceeded".to_string(),
                     ));
                 }
                 _ => {}
+            }
+
+            let delay = if policy_override.is_some() {
+                next_wait
+                    .min(check_interval.max(Duration::from_millis(1)))
+                    .max(Duration::from_millis(1))
+            } else if jitter {
+                let base_ms = next_wait.as_millis().max(100) as u64;
+                if !crate::config::is_screen_on() && base_ms >= 5_000 {
+                    // Align sleeping heartbeats onto a shared 5-second monotonic grid so all
+                    // idle WebSockets coalesce into a single cellular radio tail window.
+                    let now_epoch_ms = HEARTBEAT_EPOCH.elapsed().as_millis() as u64;
+                    let target_epoch_ms = now_epoch_ms.saturating_add(base_ms);
+                    let aligned_epoch_ms = target_epoch_ms.div_ceil(5_000) * 5_000;
+                    Duration::from_millis(aligned_epoch_ms.saturating_sub(now_epoch_ms).max(100))
+                } else {
+                    let spread_ms = (base_ms / 20).clamp(1, 1_500);
+                    let offset = rand::random::<u64>() % (spread_ms + 1);
+                    Duration::from_millis(base_ms + offset)
+                }
+            } else {
+                next_wait.max(Duration::from_millis(1))
+            };
+
+            if policy_override.is_some() {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    _ = self.closed_token.cancelled() => {
+                        return Err(WsError::Other("WebSocket closed".to_string()));
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            } else {
+                tokio::select! {
+                    _ = cancel.cancelled() => return Ok(()),
+                    _ = self.closed_token.cancelled() => {
+                        return Err(WsError::Other("WebSocket closed".to_string()));
+                    }
+                    _ = crate::config::POWER_STATE_NOTIFY.notified() => {
+                        self.refresh_tcp_keepalive();
+                    }
+                    _ = crate::config::SCREEN_WAKE_NOTIFY.notified() => {
+                        self.refresh_tcp_keepalive();
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
             }
         }
     }
@@ -1181,11 +1323,16 @@ impl RawWebSocket {
     #[cfg(any(test, feature = "heartbeat-test-utils"))]
     #[doc(hidden)]
     pub fn from_plain_stream_for_heartbeat_test(stream: TcpStream) -> Self {
+        #[cfg(any(unix, windows))]
+        let raw_sock = extract_raw_sock(&stream);
         let (read_half, write_half) = tokio::io::split(WsStream::Plain(stream));
         Self {
             reader: tokio::sync::Mutex::new(BufReader::with_capacity(128 * 1024, read_half)),
             writer: tokio::sync::Mutex::new(write_half),
+            #[cfg(any(unix, windows))]
+            raw_sock,
             closed: AtomicBool::new(false),
+            closed_token: CancellationToken::new(),
             buffered_payload: tokio::sync::Mutex::new(None),
             early_data_sent: false,
             flow_controlled: false,
@@ -1238,27 +1385,29 @@ impl RawWebSocket {
             Ok(())
         } else {
             // RFC 6455 Fragmented message if payload exceeds max frame limit
-            let chunks: Vec<&[u8]> = data.chunks(MAX_FRAME_PAYLOAD as usize).collect();
-            let total_chunks = chunks.len();
+            let max_frame = MAX_FRAME_PAYLOAD as usize;
+            let total_chunks = data.len().div_ceil(max_frame);
             let mut writer = self.writer.lock().await;
-            for (i, chunk) in chunks.into_iter().enumerate() {
+            let mut frame = Vec::new();
+            for (i, chunk) in data.chunks(max_frame).enumerate() {
                 let opcode = if i == 0 { OP_BINARY } else { OP_CONTINUATION };
                 let fin = i == total_chunks - 1;
-                let frame = build_frame_ext(opcode, chunk, true, fin);
+                frame.clear();
+                append_frame_ext(&mut frame, opcode, chunk, true, fin);
                 match tokio::time::timeout(WS_WRITE_TIMEOUT, writer.write_all(&frame)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        self.closed.store(true, Ordering::Relaxed);
+                        self.mark_closed();
                         return Err(WsError::Io(e));
                     }
                     Err(_) => {
-                        self.closed.store(true, Ordering::Relaxed);
+                        self.mark_closed();
                         return Err(WsError::Timeout);
                     }
                 }
             }
             if let Err(e) = writer.flush().await {
-                self.closed.store(true, Ordering::Relaxed);
+                self.mark_closed();
                 return Err(WsError::Io(e));
             }
             Ok(())
@@ -1269,37 +1418,64 @@ impl RawWebSocket {
         if self.is_closed() {
             return Err(WsError::Other("WebSocket closed".to_string()));
         }
+        if parts.is_empty() {
+            return Ok(());
+        }
         self.record_send_activity();
+
+        let total_payload: usize = parts.iter().map(|p| p.len()).sum();
+        if total_payload <= 256 * 1024 {
+            let mut batch_buf = Vec::with_capacity(total_payload + parts.len() * 14);
+            let max_frame = MAX_FRAME_PAYLOAD as usize;
+            for part in parts {
+                if part.len() <= max_frame {
+                    append_frame_ext(&mut batch_buf, OP_BINARY, part, true, true);
+                } else {
+                    let total_chunks = part.len().div_ceil(max_frame);
+                    for (i, chunk) in part.chunks(max_frame).enumerate() {
+                        let opcode = if i == 0 { OP_BINARY } else { OP_CONTINUATION };
+                        let fin = i == total_chunks - 1;
+                        append_frame_ext(&mut batch_buf, opcode, chunk, true, fin);
+                    }
+                }
+            }
+            let mut writer = self.writer.lock().await;
+            return self.write_frame_locked(&mut writer, &batch_buf, WS_WRITE_TIMEOUT).await;
+        }
+
         let mut writer = self.writer.lock().await;
+        let max_frame = MAX_FRAME_PAYLOAD as usize;
+        let mut frame = Vec::new();
         for part in parts {
-            if part.len() <= MAX_FRAME_PAYLOAD as usize {
-                let frame = build_frame(OP_BINARY, part, true);
+            if part.len() <= max_frame {
+                frame.clear();
+                append_frame_ext(&mut frame, OP_BINARY, part, true, true);
                 match tokio::time::timeout(WS_WRITE_TIMEOUT, writer.write_all(&frame)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        self.closed.store(true, Ordering::Relaxed);
+                        self.mark_closed();
                         return Err(WsError::Io(e));
                     }
                     Err(_) => {
-                        self.closed.store(true, Ordering::Relaxed);
+                        self.mark_closed();
                         return Err(WsError::Timeout);
                     }
                 }
             } else {
-                let chunks: Vec<&[u8]> = part.chunks(MAX_FRAME_PAYLOAD as usize).collect();
-                let total_chunks = chunks.len();
-                for (i, chunk) in chunks.into_iter().enumerate() {
+                let total_chunks = part.len().div_ceil(max_frame);
+                for (i, chunk) in part.chunks(max_frame).enumerate() {
                     let opcode = if i == 0 { OP_BINARY } else { OP_CONTINUATION };
                     let fin = i == total_chunks - 1;
-                    let frame = build_frame_ext(opcode, chunk, true, fin);
+                    frame.clear();
+                    append_frame_ext(&mut frame, opcode, chunk, true, fin);
                     match tokio::time::timeout(WS_WRITE_TIMEOUT, writer.write_all(&frame)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => {
-                            self.closed.store(true, Ordering::Relaxed);
+                            self.mark_closed();
                             return Err(WsError::Io(e));
                         }
                         Err(_) => {
-                            self.closed.store(true, Ordering::Relaxed);
+                            self.mark_closed();
                             return Err(WsError::Timeout);
                         }
                     }
@@ -1307,7 +1483,7 @@ impl RawWebSocket {
             }
         }
         if let Err(e) = writer.flush().await {
-            self.closed.store(true, Ordering::Relaxed);
+            self.mark_closed();
             return Err(WsError::Io(e));
         }
         Ok(())
@@ -1360,22 +1536,22 @@ impl RawWebSocket {
         match tokio::time::timeout(timeout, writer.write_all(frame)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                self.closed.store(true, Ordering::Relaxed);
+                self.mark_closed();
                 return Err(WsError::Io(e));
             }
             Err(_) => {
-                self.closed.store(true, Ordering::Relaxed);
+                self.mark_closed();
                 return Err(WsError::Timeout);
             }
         }
         match tokio::time::timeout(timeout, writer.flush()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                self.closed.store(true, Ordering::Relaxed);
+                self.mark_closed();
                 return Err(WsError::Io(e));
             }
             Err(_) => {
-                self.closed.store(true, Ordering::Relaxed);
+                self.mark_closed();
                 return Err(WsError::Timeout);
             }
         }
@@ -1383,100 +1559,29 @@ impl RawWebSocket {
     }
 
     pub async fn recv(&self) -> Result<Vec<u8>, WsError> {
-        if let Some(buf) = self.buffered_payload.lock().await.take() {
-            self.record_frame_activity();
-            return Ok(buf);
-        }
-        let mut assembling_buf: Option<Vec<u8>> = None;
-        while !self.is_closed() {
-            let (fin, opcode, payload) = match self.read_frame().await {
-                Ok(v) => v,
-                Err(e) => {
-                    self.closed.store(true, Ordering::Relaxed);
-                    return Err(e);
-                }
-            };
-            match opcode {
-                OP_CLOSE => {
-                    self.closed.store(true, Ordering::Relaxed);
-                    let code = if payload.len() >= 2 {
-                        u16::from_be_bytes([payload[0], payload[1]])
-                    } else {
-                        1005
-                    };
-                    let reason = if payload.len() > 2 {
-                        String::from_utf8_lossy(&payload[2..]).to_string()
-                    } else {
-                        String::new()
-                    };
-                    ldebug!("WebSocket remote OP_CLOSE code={} reason='{}'", code, reason);
-                    let mut close_payload = payload;
-                    if close_payload.len() > 2 {
-                        close_payload.truncate(2);
-                    }
-                    let reply = build_frame(OP_CLOSE, &close_payload, true);
-                    let _ = self.write_frame(&reply, WS_CONTROL_TIMEOUT).await;
-                    return Err(WsError::Io(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        if reason.is_empty() { format!("EOF (code {})", code) } else { format!("EOF (code {}: {})", code, reason) },
-                    )));
-                }
-                OP_PING => {
-                    self.record_frame_activity();
-                    let pong = build_frame(OP_PONG, &payload, true);
-                    let _ = self.write_frame(&pong, WS_CONTROL_TIMEOUT).await;
-                    continue;
-                }
-                OP_PONG => {
-                    self.record_pong(&payload);
-                    continue;
-                }
-                OP_TEXT | OP_BINARY => {
-                    self.record_frame_activity();
-                    if fin {
-                        return Ok(payload);
-                    } else {
-                        assembling_buf = Some(payload);
-                    }
-                }
-                OP_CONTINUATION => {
-                    self.record_frame_activity();
-                    if let Some(mut buf) = assembling_buf.take() {
-                        if (buf.len() as u64) + (payload.len() as u64) > MAX_FRAME_PAYLOAD {
-                            self.closed.store(true, Ordering::Relaxed);
-                            return Err(WsError::Other(format!(
-                                "reassembled frame too large: {} bytes",
-                                buf.len() + payload.len()
-                            )));
-                        }
-                        buf.extend_from_slice(&payload);
-                        if fin {
-                            return Ok(buf);
-                        } else {
-                            assembling_buf = Some(buf);
-                        }
-                    } else {
-                        return Ok(payload);
-                    }
-                }
-                _ => {}
-            }
-        }
-        Err(WsError::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "EOF",
-        )))
+        self.recv_inner(None).await
     }
 
     pub async fn close(&self) {
-        if self.closed.swap(true, Ordering::Relaxed) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            self.closed_token.cancel();
             return;
         }
+        self.closed_token.cancel();
         let frame = build_frame(OP_CLOSE, &[], true);
         let _ = self.write_frame(&frame, WS_CONTROL_TIMEOUT).await;
     }
 
     pub async fn recv_with_timeout(&self, dur: Duration) -> Result<Vec<u8>, WsError> {
+        let deadline = tokio::time::Instant::now() + dur;
+        self.recv_inner(Some(deadline)).await
+    }
+
+    async fn recv_inner(&self, deadline: Option<tokio::time::Instant>) -> Result<Vec<u8>, WsError> {
+        if let Some(buf) = self.buffered_payload.lock().await.take() {
+            self.record_frame_activity();
+            return Ok(buf);
+        }
         let mut assembling_buf: Option<Vec<u8>> = None;
         loop {
             if self.is_closed() {
@@ -1485,21 +1590,37 @@ impl RawWebSocket {
                     "EOF",
                 )));
             }
-            let frame = {
+            let frame_res = if let Some(dl) = deadline {
                 let mut reader = self.reader.lock().await;
-                match tokio::time::timeout(dur, read_frame_locked(&mut reader, &self.heartbeat)).await {
-                    Ok(Ok(v)) => v,
-                    Ok(Err(e)) => {
-                        self.closed.store(true, Ordering::Relaxed);
-                        return Err(e);
+                match tokio::time::timeout_at(dl, read_frame_locked(&mut reader, &self.heartbeat)).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        // Timeout can interrupt read_frame_locked mid-header/payload and
+                        // discard in-flight fragments; permanently close the stream.
+                        self.mark_closed();
+                        return Err(WsError::Timeout);
                     }
-                    Err(_) => return Err(WsError::Timeout),
+                }
+            } else {
+                self.read_frame().await
+            };
+
+            let (fin, opcode, payload) = match frame_res {
+                Ok(v) => v,
+                Err(e) => {
+                    self.mark_closed();
+                    return Err(e);
                 }
             };
-            let (fin, opcode, payload) = frame;
+
             match opcode {
                 OP_CLOSE => {
-                    self.closed.store(true, Ordering::Relaxed);
+                    self.mark_closed();
+                    if payload.len() == 1 {
+                        return Err(WsError::Other(
+                            "WebSocket protocol error: invalid 1-byte close payload".to_string(),
+                        ));
+                    }
                     let code = if payload.len() >= 2 {
                         u16::from_be_bytes([payload[0], payload[1]])
                     } else {
@@ -1516,16 +1637,39 @@ impl RawWebSocket {
                         close_payload.truncate(2);
                     }
                     let reply = build_frame(OP_CLOSE, &close_payload, true);
-                    let _ = self.write_frame(&reply, WS_CONTROL_TIMEOUT).await;
+                    let reply_timeout = deadline
+                        .map(|dl| {
+                            WS_CONTROL_TIMEOUT
+                                .min(dl.saturating_duration_since(tokio::time::Instant::now()))
+                        })
+                        .unwrap_or(WS_CONTROL_TIMEOUT);
+                    if !reply_timeout.is_zero() {
+                        let _ = self.write_frame(&reply, reply_timeout).await;
+                    }
                     return Err(WsError::Io(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
-                        if reason.is_empty() { format!("EOF (code {})", code) } else { format!("EOF (code {}: {})", code, reason) },
+                        if reason.is_empty() {
+                            format!("EOF (code {})", code)
+                        } else {
+                            format!("EOF (code {}: {})", code, reason)
+                        },
                     )));
                 }
                 OP_PING => {
                     self.record_frame_activity();
                     let pong = build_frame(OP_PONG, &payload, true);
-                    let _ = self.write_frame(&pong, WS_CONTROL_TIMEOUT).await;
+                    let pong_timeout = match deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                            if rem.is_zero() {
+                                self.mark_closed();
+                                return Err(WsError::Timeout);
+                            }
+                            WS_CONTROL_TIMEOUT.min(rem)
+                        }
+                        None => WS_CONTROL_TIMEOUT,
+                    };
+                    self.write_frame(&pong, pong_timeout).await?;
                     continue;
                 }
                 OP_PONG => {
@@ -1534,6 +1678,13 @@ impl RawWebSocket {
                 }
                 OP_TEXT | OP_BINARY => {
                     self.record_frame_activity();
+                    if assembling_buf.is_some() {
+                        self.mark_closed();
+                        return Err(WsError::Other(
+                            "WebSocket protocol error: unexpected data frame while fragmented message in progress"
+                                .to_string(),
+                        ));
+                    }
                     if fin {
                         return Ok(payload);
                     } else {
@@ -1544,7 +1695,7 @@ impl RawWebSocket {
                     self.record_frame_activity();
                     if let Some(mut buf) = assembling_buf.take() {
                         if (buf.len() as u64) + (payload.len() as u64) > MAX_FRAME_PAYLOAD {
-                            self.closed.store(true, Ordering::Relaxed);
+                            self.mark_closed();
                             return Err(WsError::Other(format!(
                                 "reassembled frame too large: {} bytes",
                                 buf.len() + payload.len()
@@ -1557,10 +1708,20 @@ impl RawWebSocket {
                             assembling_buf = Some(buf);
                         }
                     } else {
-                        return Ok(payload);
+                        self.mark_closed();
+                        return Err(WsError::Other(
+                            "WebSocket protocol error: unexpected continuation frame without initial data frame"
+                                .to_string(),
+                        ));
                     }
                 }
-                _ => continue,
+                other => {
+                    self.mark_closed();
+                    return Err(WsError::Other(format!(
+                        "WebSocket protocol error: unsupported opcode 0x{:x}",
+                        other
+                    )));
+                }
             }
         }
     }
@@ -1581,8 +1742,46 @@ async fn read_frame_locked(
     read_exact_active(reader, &mut hdr, heartbeat).await?;
 
     let fin = (hdr[0] & 0x80) != 0;
+    let rsv = hdr[0] & 0x70;
+    if rsv != 0 {
+        return Err(WsError::Other(format!(
+            "WebSocket protocol error: non-zero RSV bits (0x{:02x})",
+            rsv
+        )));
+    }
     let opcode = hdr[0] & 0x0F;
+    if !matches!(
+        opcode,
+        OP_CONTINUATION | OP_TEXT | OP_BINARY | OP_CLOSE | OP_PING | OP_PONG
+    ) {
+        return Err(WsError::Other(format!(
+            "WebSocket protocol error: unknown opcode 0x{:x}",
+            opcode
+        )));
+    }
+
+    let has_mask = (hdr[1] & 0x80) != 0;
+    if has_mask {
+        return Err(WsError::Other(
+            "WebSocket protocol error: masked server frame".to_string(),
+        ));
+    }
+
     let mut length = (hdr[1] & 0x7F) as u64;
+    if opcode >= 0x8 {
+        if !fin {
+            return Err(WsError::Other(format!(
+                "WebSocket protocol error: fragmented control frame (opcode=0x{:x})",
+                opcode
+            )));
+        }
+        if length > 125 {
+            return Err(WsError::Other(format!(
+                "WebSocket protocol error: control frame too large (len_code={}, opcode=0x{:x})",
+                length, opcode
+            )));
+        }
+    }
 
     if length == 126 {
         let mut buf = [0u8; 2];
@@ -1594,12 +1793,6 @@ async fn read_frame_locked(
         length = BigEndian::read_u64(&buf);
     }
 
-    let has_mask = (hdr[1] & 0x80) != 0;
-    let mut mask_key = [0u8; 4];
-    if has_mask {
-        read_exact_active(reader, &mut mask_key, heartbeat).await?;
-    }
-
     if length > MAX_FRAME_PAYLOAD {
         return Err(WsError::Other(format!(
             "frame too large: {} bytes (max {})",
@@ -1609,9 +1802,6 @@ async fn read_frame_locked(
     let mut payload = vec![0u8; length as usize];
     if length > 0 {
         read_exact_active(reader, &mut payload, heartbeat).await?;
-    }
-    if has_mask {
-        xor_mask_in_place(&mut payload, &mask_key);
     }
     Ok((fin, opcode, payload))
 }
@@ -1636,7 +1826,25 @@ async fn read_exact_active(
 // Frame builder
 // ---------------------------------------------------------------------------
 
-pub fn build_frame_ext(opcode: u8, data: &[u8], mask: bool, fin: bool) -> Vec<u8> {
+#[inline]
+fn fast_ws_mask_key() -> [u8; 4] {
+    std::thread_local! {
+        static STATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    STATE.with(|cell| {
+        let mut x = cell.get();
+        if x == 0 {
+            x = rand::random::<u64>() | 1;
+        }
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        cell.set(x);
+        (x.wrapping_mul(0x2545_F491_4F6C_DD1D) as u32).to_ne_bytes()
+    })
+}
+
+pub fn append_frame_ext(out: &mut Vec<u8>, opcode: u8, data: &[u8], mask: bool, fin: bool) {
     let length = data.len();
     let fb = if fin {
         0x80 | (opcode & 0x0F)
@@ -1654,53 +1862,38 @@ pub fn build_frame_ext(opcode: u8, data: &[u8], mask: bool, fin: bool) -> Vec<u8
         header_size += 8;
     }
 
-    let total_size = header_size + length;
-    let mut result = vec![0u8; total_size];
+    out.reserve(header_size + length);
+    out.push(fb);
 
-    let mut pos = 0;
-    result[pos] = fb;
-    pos += 1;
-
-    let mut mask_key = [0u8; 4];
-    if mask {
-        rand::thread_rng().fill_bytes(&mut mask_key);
-    }
-
+    let mask_bit = if mask { 0x80 } else { 0 };
     if length < 126 {
-        let mut lb = length as u8;
-        if mask {
-            lb |= 0x80;
-        }
-        result[pos] = lb;
-        pos += 1;
+        out.push((length as u8) | mask_bit);
     } else if length < 65536 {
-        let mut lb = 126u8;
-        if mask {
-            lb |= 0x80;
-        }
-        result[pos] = lb;
-        pos += 1;
-        BigEndian::write_u16(&mut result[pos..], length as u16);
-        pos += 2;
+        out.push(126u8 | mask_bit);
+        let mut len_bytes = [0u8; 2];
+        BigEndian::write_u16(&mut len_bytes, length as u16);
+        out.extend_from_slice(&len_bytes);
     } else {
-        let mut lb = 127u8;
-        if mask {
-            lb |= 0x80;
-        }
-        result[pos] = lb;
-        pos += 1;
-        BigEndian::write_u64(&mut result[pos..], length as u64);
-        pos += 8;
+        out.push(127u8 | mask_bit);
+        let mut len_bytes = [0u8; 8];
+        BigEndian::write_u64(&mut len_bytes, length as u64);
+        out.extend_from_slice(&len_bytes);
     }
 
     if mask {
-        result[pos..pos + 4].copy_from_slice(&mask_key);
-        pos += 4;
-        result[pos..pos + length].copy_from_slice(data);
-        xor_mask_in_place(&mut result[pos..pos + length], &mask_key);
+        let mask_key = fast_ws_mask_key();
+        out.extend_from_slice(&mask_key);
+        let payload_start = out.len();
+        out.extend_from_slice(data);
+        xor_mask_in_place(&mut out[payload_start..], &mask_key);
     } else {
-        result[pos..pos + length].copy_from_slice(data);
+        out.extend_from_slice(data);
     }
+}
+
+pub fn build_frame_ext(opcode: u8, data: &[u8], mask: bool, fin: bool) -> Vec<u8> {
+    let mut result = Vec::with_capacity(14 + data.len());
+    append_frame_ext(&mut result, opcode, data, mask, fin);
     result
 }
 
@@ -1713,10 +1906,22 @@ pub fn build_frame(opcode: u8, data: &[u8], mask: bool) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 fn apply_tcp_keepalive(socket: &socket2::Socket) {
+    let (idle_secs, intvl_secs) = if !crate::config::is_screen_on() || crate::config::is_power_save_mode() {
+        // Screen off / power saver: relax kernel TCP keepalive to 180s so LTE/5G modems
+        // can stay in RRC_IDLE (~5 mW), while userspace WebSocket PINGs coalesce at >= 60s.
+        (180, 30)
+    } else if crate::config::MOBILE_NETWORK.load(Ordering::Relaxed) {
+        // Active screen + cellular: userspace WS PING probes at 25s, so kernel SO_KEEPALIVE
+        // acts only as a 45s dead-socket safety net without duplicate 20s radio tail wakeups.
+        (45, 10)
+    } else {
+        // Active screen + broadband Wi-Fi / Ethernet: 60s avoids Wi-Fi DTIM wakeup churn.
+        (60, 10)
+    };
     #[allow(unused_mut)]
     let mut ka = socket2::TcpKeepalive::new()
-        .with_time(Duration::from_secs(15))
-        .with_interval(Duration::from_secs(5));
+        .with_time(Duration::from_secs(idle_secs))
+        .with_interval(Duration::from_secs(intvl_secs));
     #[cfg(any(
         target_os = "android",
         target_os = "linux",
@@ -1751,11 +1956,9 @@ pub fn set_client_sock_opts(stream: &TcpStream) {
     let _ = stream.set_nodelay(TCP_NODELAY.load(Ordering::Relaxed));
     let sock = socket2::SockRef::from(stream);
     crate::platform::configure_socket_platform(&sock);
-    apply_tcp_keepalive(&sock);
-    // Note: Do NOT clamp TCP_MAXSEG on local client/loopback connections.
-    // The Telegram client connects via 127.0.0.1 where MTU is 65536 bytes.
-    // Clamping MSS on loopback would fragment local IPC into 1240-byte chunks
-    // and bottleneck transfer speeds to 256 KB/s.
+    // Note: Do NOT enable 15s TCP keepalive or clamp TCP_MAXSEG on 127.0.0.1 loopback sockets.
+    // Both endpoints live on local loopback (MTU 65536), so loopback keepalive timers only
+    // generate unnecessary kernel softirqs without traversing any NAT.
 }
 
 pub fn set_sock_opts(stream: &TcpStream) {
@@ -1811,7 +2014,17 @@ pub async fn connect_outbound_tcp(
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        let _ = crate::protect_socket_fd(socket.as_raw_fd());
+        let fd = socket.as_raw_fd();
+        if !crate::protect_socket_fd(fd) {
+            crate::lwarn!(
+                "protect_socket_fd(fd={}) returned false; aborting outbound TCP connect",
+                fd
+            );
+            return Err(WsError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "socket protection callback failed",
+            )));
+        }
     }
 
     let target_sockaddr = socket2::SockAddr::from(*addr);
@@ -1938,6 +2151,8 @@ pub async fn ws_upgrade_stream(
     if relay && early_data.is_some_and(|data| !data.is_empty()) {
         return Err(WsError::Other("TCP relay requires binary frames after readiness ACK".to_string()));
     }
+    #[cfg(any(unix, windows))]
+    let raw_sock = extract_raw_sock(stream.tcp_stream());
     let (read_half, mut write_half) = tokio::io::split(stream);
 
     let mut ws_key_bytes = [0u8; 16];
@@ -2068,7 +2283,10 @@ pub async fn ws_upgrade_stream(
         return Ok(RawWebSocket {
             reader: tokio::sync::Mutex::new(bufreader),
             writer: tokio::sync::Mutex::new(write_half),
+            #[cfg(any(unix, windows))]
+            raw_sock,
             closed: AtomicBool::new(false),
+            closed_token: CancellationToken::new(),
             buffered_payload: tokio::sync::Mutex::new(None),
             early_data_sent: early_data_applied,
             flow_controlled: false,
@@ -2160,7 +2378,10 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
         host_header,
         addrs,
     );
-    let addrs = ordered_addrs.as_slice();
+    let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
+    let max_cands = if is_mobile { 4 } else { 6 };
+    let addrs = &ordered_addrs[..ordered_addrs.len().min(max_cands)];
+    let max_concurrent_he = if is_mobile { 3 } else { 4 };
 
     let stagger_delay = compute_happy_eyeballs_delay();
     let num_addrs = addrs.len();
@@ -2276,8 +2497,7 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                         remaining.saturating_sub(Duration::from_millis(50)),
                     );
 
-                    let should_split = is_tls_client_hello_split_enabled()
-                        && (tls_sni.contains("workers.dev") || tls_sni.contains("pages.dev"));
+                    let should_split = should_split_tls_sni(&tls_sni);
                     let split_stream = TlsClientHelloSplitStream::new_with_options(
                         stream,
                         should_split,
@@ -2516,7 +2736,7 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                     }
                 }
             }
-            _ = stagger_timer.tick(), if next_idx < num_addrs => {
+            _ = stagger_timer.tick(), if next_idx < num_addrs && remaining_active < max_concurrent_he => {
                 let target_addr = addrs[next_idx];
                 let cand_idx = next_idx;
                 next_idx += 1;
@@ -2573,24 +2793,35 @@ pub async fn ws_connect_happy_eyeballs(
     ws_connect_happy_eyeballs_ext(domain, path, None, addrs, timeout).await
 }
 
-async fn read_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<String, WsError> {
+async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<String, WsError> {
+    use tokio::io::AsyncBufReadExt;
     let mut buf = Vec::with_capacity(128);
-    let mut byte = [0u8; 1];
     loop {
-        let n = reader.read(&mut byte).await?;
-        if n == 0 {
-            return Err(WsError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "EOF",
-            )));
-        }
-        buf.push(byte[0]);
-        if byte[0] == b'\n' {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Err(WsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "EOF",
+                )));
+            }
             break;
         }
-        if buf.len() > 16384 {
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > 16384 {
+                return Err(WsError::Other("header line too long".to_string()));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len() + len > 16384 {
             return Err(WsError::Other("header line too long".to_string()));
         }
+        buf.extend_from_slice(available);
+        reader.consume(len);
     }
     Ok(String::from_utf8_lossy(&buf).to_string())
 }
@@ -2739,6 +2970,10 @@ mod tests {
             classify_fingerprint("android"),
             ("chrome", FingerprintCapability::Mapped)
         );
+        assert_eq!(
+            classify_fingerprint("chrome124"),
+            ("chrome", FingerprintCapability::Mapped)
+        );
 
         assert_eq!(
             classify_fingerprint("unknown_parrot"),
@@ -2850,5 +3085,90 @@ mod tests {
         assert_eq!(&buf, &fake_client_hello);
 
         write_task.await.unwrap();
+    }
+
+    #[cfg(feature = "heartbeat-test-utils")]
+    async fn ws_test_pair() -> (RawWebSocket, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        (RawWebSocket::from_plain_stream_for_heartbeat_test(client), peer)
+    }
+
+    #[cfg(feature = "heartbeat-test-utils")]
+    #[tokio::test]
+    async fn ws_rejects_masked_rsv_bad_control_and_fragmentation_violations() {
+        use tokio::io::AsyncWriteExt;
+
+        let bad_frames: &[&[u8]] = &[
+            // Masked server frame (mask bit set + 4-byte key + payload)
+            &[0x82, 0x81, 1, 2, 3, 4, b'x' ^ 1],
+            // Non-zero RSV1 bit
+            &[0x92, 0x01, b'x'],
+            // Fragmented control frame (OP_PING with FIN=0)
+            &[0x09, 0x00],
+            // Oversized control frame (OP_PING len code 126)
+            &[0x89, 126, 0, 126],
+            // Unknown opcode 0x3
+            &[0x83, 0x00],
+            // Orphan OP_CONTINUATION without initial data frame
+            &[0x80, 0x02, b'a', b'b'],
+            // 1-byte OP_CLOSE payload (invalid per RFC 6455)
+            &[0x88, 0x01, 0x00],
+            // Data frame sent while fragmented message is still incomplete
+            &[0x02, 0x01, b'a', 0x82, 0x01, b'b'],
+        ];
+
+        for frame_bytes in bad_frames {
+            let (ws, mut peer) = ws_test_pair().await;
+            peer.write_all(frame_bytes).await.unwrap();
+            peer.flush().await.unwrap();
+            let err = ws.recv().await.unwrap_err();
+            assert!(
+                matches!(err, WsError::Other(_)),
+                "expected protocol error for {:?}, got {:?}",
+                frame_bytes,
+                err
+            );
+            assert!(ws.is_closed(), "stream must close on invalid frame {:?}", frame_bytes);
+        }
+    }
+
+    #[cfg(feature = "heartbeat-test-utils")]
+    #[tokio::test]
+    async fn ws_recv_with_timeout_enforces_single_deadline_and_closes_on_timeout() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Mid-frame timeout marks stream closed so subsequent recv cannot desync.
+        let (ws, mut peer) = ws_test_pair().await;
+        // Write only partial 2-byte header (claims 4-byte payload, none sent).
+        peer.write_all(&[0x82, 0x04]).await.unwrap();
+        let err = ws.recv_with_timeout(Duration::from_millis(30)).await.unwrap_err();
+        assert!(matches!(err, WsError::Timeout), "got {:?}", err);
+        assert!(ws.is_closed(), "mid-frame timeout must close WebSocket");
+        assert!(ws.recv().await.is_err());
+
+        // 2. Repeated OP_PING frames must not extend overall recv_with_timeout deadline forever.
+        let (ws2, mut peer2) = ws_test_pair().await;
+        let ping_sender = tokio::spawn(async move {
+            for _ in 0..8 {
+                if peer2.write_all(&[0x89, 0x00]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        let err2 = ws2.recv_with_timeout(Duration::from_millis(80)).await.unwrap_err();
+        assert!(matches!(err2, WsError::Timeout), "got {:?}", err2);
+        assert!(
+            started.elapsed() < Duration::from_millis(180),
+            "total deadline must cap repeated control frames, elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(ws2.is_closed());
+        ping_sender.abort();
     }
 }

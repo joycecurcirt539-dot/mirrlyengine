@@ -2,7 +2,7 @@ use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -25,6 +25,37 @@ pub fn get_socks5_uplink_mode() -> i32 {
 #[inline]
 pub fn set_socks5_uplink_mode(mode: i32) {
     SOCKS5_UPLINK_MODE.store(mode, Ordering::Relaxed);
+}
+
+const TLS_FP_CHROME: u8 = 0;
+const TLS_FP_FIREFOX: u8 = 1;
+const TLS_FP_SAFARI: u8 = 2;
+const TLS_FP_IOS: u8 = 3;
+const TLS_FP_RANDOMIZED: u8 = 4;
+
+static TLS_FINGERPRINT_PROFILE: AtomicU8 = AtomicU8::new(TLS_FP_CHROME);
+
+#[inline]
+pub fn get_tls_fingerprint_profile() -> &'static str {
+    match TLS_FINGERPRINT_PROFILE.load(Ordering::Acquire) {
+        TLS_FP_FIREFOX => "firefox",
+        TLS_FP_SAFARI => "safari",
+        TLS_FP_IOS => "ios",
+        TLS_FP_RANDOMIZED => "randomized",
+        _ => "chrome",
+    }
+}
+
+#[inline]
+pub fn set_tls_fingerprint_profile(canonical: &str) {
+    let code = match canonical {
+        "firefox" => TLS_FP_FIREFOX,
+        "safari" => TLS_FP_SAFARI,
+        "ios" => TLS_FP_IOS,
+        "randomized" => TLS_FP_RANDOMIZED,
+        _ => TLS_FP_CHROME,
+    };
+    TLS_FINGERPRINT_PROFILE.store(code, Ordering::Release);
 }
 pub const DEFAULT_RECV_BUF: usize = 0;
 pub const DEFAULT_SEND_BUF: usize = 0;
@@ -258,6 +289,25 @@ pub static LOG_VERBOSE: AtomicBool = AtomicBool::new(false);
 /// Set by the Android connectivity observer. Wi-Fi keeps the existing tuning;
 /// cellular uses a smaller shared dial budget and a conservative idle pool.
 pub static MOBILE_NETWORK: AtomicBool = AtomicBool::new(false);
+/// Mirrors `NetworkProfile.screen_on` for lock-free checks in warm pools, heartbeats, and timers.
+pub static SCREEN_ON: AtomicBool = AtomicBool::new(true);
+/// Mirrors `NetworkProfile.power_save_mode` for lock-free checks in socket options and pools.
+pub static POWER_SAVE_MODE: AtomicBool = AtomicBool::new(false);
+/// Wakes sleeping warm-pool housekeepers and heartbeat loops immediately on screen wakeup.
+pub static SCREEN_WAKE_NOTIFY: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
+/// Notifies live WebSocket bridges whenever `screen_on` or `power_save_mode` changes
+/// (both wake and sleep transitions) so kernel TCP keepalive and heartbeat schedules adapt immediately.
+pub static POWER_STATE_NOTIFY: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
+
+#[inline]
+pub fn is_screen_on() -> bool {
+    SCREEN_ON.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn is_power_save_mode() -> bool {
+    POWER_SAVE_MODE.load(Ordering::Relaxed)
+}
 
 /// Throttling of concurrent dial attempts (disabled by default, managed via Advanced Settings).
 pub static DIAL_THROTTLING_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -355,6 +405,98 @@ pub static CFPROXY_429: Lazy<RwLock<HashMap<String, Cfproxy429State>>> =
 
 // Flowseal Anycast CDN per-DC routing configuration (independent of Cloudflare Worker `user_domain`).
 pub static FLOWSEAL_PER_DC_ENABLED: AtomicBool = AtomicBool::new(false);
+
+// ---------------------------------------------------------------------------
+// Media Rescue & Recovery Settings (Opt-in, default OFF to preserve baseline)
+// ---------------------------------------------------------------------------
+
+/// Option 1 (Flowseal CDN + Cloudflare Worker): Split TLS ClientHello SNI on ALL domains
+/// (including `.co.uk`, `.com`, and custom worker domains), not just `workers.dev`/`pages.dev`.
+pub static TLS_SPLIT_ALL_DOMAINS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Option 2 (Flowseal CDN + Cloudflare Worker): Automatically fall back to port 80 plain HTTP
+/// WebSocket (`/apiws` carries end-to-end MTProto encryption) if TLS 443 handshake fails/times out.
+pub static WS_HTTP_FALLBACK_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Option 3 (Cloudflare Worker only): Target Telegram DC4/DC2 media gateway IP policy.
+pub const MEDIA_GATEWAY_DEFAULT: i32 = 0;
+pub const MEDIA_GATEWAY_FLOWSEAL_220: i32 = 1;
+pub const MEDIA_GATEWAY_PASSTHROUGH: i32 = 2;
+pub static MEDIA_GATEWAY_MODE: AtomicI32 = AtomicI32::new(MEDIA_GATEWAY_DEFAULT);
+
+/// Option 4 (Flowseal CDN + Cloudflare Worker · SOCKS5): Wait for upstream WebSocket readiness
+/// on media streams before sending `0x05 0x00` SOCKS5 reply so Telegram immediately retries on failure.
+pub static SOCKS5_SAFE_MEDIA_HANDSHAKE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Option 5 (Flowseal CDN only): Stripe/rotate concurrent media download streams across top healthy
+/// Anycast CDN domains to prevent Cloudflare Edge HTTP 429 rate-limiting under multi-chunk downloads.
+pub static MEDIA_CDN_STRIPE_ENABLED: AtomicBool = AtomicBool::new(false);
+pub static MEDIA_STRIPE_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub fn is_tls_split_all_domains_enabled() -> bool {
+    TLS_SPLIT_ALL_DOMAINS_ENABLED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_tls_split_all_domains_enabled(enabled: bool) {
+    TLS_SPLIT_ALL_DOMAINS_ENABLED.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub fn is_ws_http_fallback_enabled() -> bool {
+    WS_HTTP_FALLBACK_ENABLED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_ws_http_fallback_enabled(enabled: bool) {
+    WS_HTTP_FALLBACK_ENABLED.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub fn get_media_gateway_mode() -> i32 {
+    MEDIA_GATEWAY_MODE.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_media_gateway_mode(mode: i32) -> i32 {
+    let clamped = match mode {
+        MEDIA_GATEWAY_FLOWSEAL_220 => MEDIA_GATEWAY_FLOWSEAL_220,
+        MEDIA_GATEWAY_PASSTHROUGH => MEDIA_GATEWAY_PASSTHROUGH,
+        _ => MEDIA_GATEWAY_DEFAULT,
+    };
+    MEDIA_GATEWAY_MODE.store(clamped, Ordering::Release);
+    clamped
+}
+
+#[inline]
+pub fn is_socks5_safe_media_handshake_enabled() -> bool {
+    SOCKS5_SAFE_MEDIA_HANDSHAKE_ENABLED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_socks5_safe_media_handshake_enabled(enabled: bool) {
+    SOCKS5_SAFE_MEDIA_HANDSHAKE_ENABLED.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub fn is_media_cdn_stripe_enabled() -> bool {
+    MEDIA_CDN_STRIPE_ENABLED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_media_cdn_stripe_enabled(enabled: bool) {
+    MEDIA_CDN_STRIPE_ENABLED.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub fn next_media_stripe_index(window: usize) -> usize {
+    if window <= 1 {
+        0
+    } else {
+        MEDIA_STRIPE_CURSOR.fetch_add(1, Ordering::Relaxed) % window
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FlowsealDcRouteKey {
@@ -628,9 +770,8 @@ pub fn set_flowseal_dc_domains_from_json(raw_json: &str) -> Result<usize, String
 pub const CFPROXY_DOMAINS_URL: &str =
     "https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt";
 
-// MTProto proxy secret
-pub static PROXY_SECRET: Lazy<RwLock<String>> =
-    Lazy::new(|| RwLock::new("00000000000000000000000000000000".to_string()));
+// MTProto proxy secret (empty until explicitly configured via SetSecret / StartProxy)
+pub static PROXY_SECRET: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(String::new()));
 
 pub const DEFAULT_FAKETLS_DOMAIN: &str = "www.google.com";
 
@@ -656,52 +797,84 @@ pub fn set_faketls_domain(domain: &str) {
     *FAKETLS_DOMAIN.write() = effective.to_string();
 }
 
-pub fn apply_proxy_secret_input(raw: &str) -> bool {
+fn is_valid_faketls_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || !domain.is_ascii() {
+        return false;
+    }
+    if domain.starts_with('.') || domain.ends_with('.') {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+pub fn parse_proxy_secret_input(raw: &str) -> Option<(String, Option<String>)> {
     let s = raw.trim();
     if !s.is_ascii() || s.len() < 32 {
-        return false;
+        return None;
     }
     if s.len() >= 34 && s[..2].eq_ignore_ascii_case("ee") {
         let sec_hex = &s[2..34];
         if hex::decode(sec_hex).is_err() {
-            return false;
+            return None;
         }
         let domain_hex = &s[34..];
         let parsed_domain = if domain_hex.is_empty() {
             None
         } else {
-            hex::decode(domain_hex)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .map(|d| d.trim().to_string())
-                .filter(|d| !d.is_empty() && !d.contains('\0'))
+            let bytes = hex::decode(domain_hex).ok()?;
+            let dom = String::from_utf8(bytes).ok()?;
+            if !is_valid_faketls_domain(&dom) {
+                return None;
+            }
+            Some(dom)
         };
-        *PROXY_SECRET.write() = sec_hex.to_ascii_lowercase();
-        set_faketls_domain(parsed_domain.as_deref().unwrap_or(DEFAULT_FAKETLS_DOMAIN));
-        return true;
+        return Some((sec_hex.to_ascii_lowercase(), parsed_domain));
     }
     if s.len() == 34 && s[..2].eq_ignore_ascii_case("dd") {
         let sec_hex = &s[2..34];
         if hex::decode(sec_hex).is_err() {
-            return false;
+            return None;
         }
-        *PROXY_SECRET.write() = sec_hex.to_ascii_lowercase();
-        set_faketls_domain(DEFAULT_FAKETLS_DOMAIN);
-        return true;
+        return Some((sec_hex.to_ascii_lowercase(), None));
     }
-    if s.len() == 32 {
-        if hex::decode(s).is_err() {
-            return false;
-        }
-        *PROXY_SECRET.write() = s.to_ascii_lowercase();
-        set_faketls_domain(DEFAULT_FAKETLS_DOMAIN);
-        return true;
+    if s.len() == 32 && hex::decode(s).is_ok() {
+        return Some((s.to_ascii_lowercase(), None));
     }
-    false
+    None
+}
+
+pub fn apply_parsed_proxy_secret(secret_hex: String, domain: Option<String>) {
+    *PROXY_SECRET.write() = secret_hex;
+    set_faketls_domain(domain.as_deref().unwrap_or(DEFAULT_FAKETLS_DOMAIN));
+}
+
+pub fn has_valid_proxy_secret() -> bool {
+    let sec = PROXY_SECRET.read();
+    sec.len() == 32 && sec.is_ascii() && hex::decode(sec.as_str()).is_ok()
+}
+
+pub fn apply_proxy_secret_input(raw: &str) -> bool {
+    if let Some((sec_hex, domain)) = parse_proxy_secret_input(raw) {
+        apply_parsed_proxy_secret(sec_hex, domain);
+        true
+    } else {
+        false
+    }
 }
 
 pub fn format_secret_with_prefix(tls_enabled: bool) -> String {
     let sec = PROXY_SECRET.read().clone();
+    if sec.len() != 32 || !sec.is_ascii() || hex::decode(&sec).is_err() {
+        return String::new();
+    }
     if tls_enabled {
         let domain = get_faketls_domain();
         let domain_hex = hex::encode(domain.as_bytes());
@@ -804,6 +977,29 @@ pub fn canonical_dc_ipv4(dc: i32) -> &'static str {
 
 pub fn canonical_ipv4_for_dc(dc: i32) -> &'static str {
     canonical_dc_ipv4(dc)
+}
+
+pub fn canonical_media_ipv4_for_dc(dc: i32) -> &'static str {
+    match dc {
+        1 => "149.154.175.52",
+        2 => "149.154.167.52",
+        3 => "149.154.175.101",
+        4 => "149.154.167.93",
+        5 => "91.108.56.131",
+        _ => canonical_dc_ipv4(dc),
+    }
+}
+
+/// Resolves the canonical Telegram destination IPv4 passed to a personal Cloudflare Worker (`/apiws?dst=...`)
+/// for `(dc, is_media)` according to the active `MEDIA_GATEWAY_MODE`.
+pub fn canonical_worker_dst_for_slot(dc: i32, is_media: bool) -> &'static str {
+    if !is_media {
+        return canonical_dc_ipv4(dc);
+    }
+    if get_media_gateway_mode() == MEDIA_GATEWAY_FLOWSEAL_220 && (dc == 2 || dc == 4) {
+        return "149.154.167.220";
+    }
+    canonical_media_ipv4_for_dc(dc)
 }
 
 pub fn lookup_telegram_dc_by_ip(ip_str: &str) -> Option<(i32, bool)> {
@@ -1003,6 +1199,17 @@ pub struct Stats {
     pub pool_misses: AtomicI64,
     pub mtproto_429_cooldown_hits: AtomicI64,
     pub socks5_429_cooldown_hits: AtomicI64,
+    pub socks5_connections_total: AtomicI64,
+    pub socks5_connections_active: AtomicI64,
+    pub socks5_bytes_up: AtomicI64,
+    pub socks5_bytes_down: AtomicI64,
+    pub socks5_errors: AtomicI64,
+    pub socks5_auth_failures: AtomicI64,
+    pub mtproto_connections_total: AtomicI64,
+    pub mtproto_connections_active: AtomicI64,
+    pub mtproto_bytes_up: AtomicI64,
+    pub mtproto_bytes_down: AtomicI64,
+    pub mtproto_errors: AtomicI64,
 }
 
 pub static STATS: Lazy<Stats> = Lazy::new(Stats::default);
@@ -1011,6 +1218,24 @@ impl Stats {
     #[inline]
     pub fn dec_connections_active(&self) {
         let _ = self.connections_active.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |v| Some(if v > 0 { v - 1 } else { 0 }),
+        );
+    }
+
+    #[inline]
+    pub fn dec_socks5_connections_active(&self) {
+        let _ = self.socks5_connections_active.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |v| Some(if v > 0 { v - 1 } else { 0 }),
+        );
+    }
+
+    #[inline]
+    pub fn dec_mtproto_connections_active(&self) {
+        let _ = self.mtproto_connections_active.fetch_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |v| Some(if v > 0 { v - 1 } else { 0 }),
@@ -1088,6 +1313,17 @@ impl Stats {
         self.pool_misses.store(0, Ordering::Relaxed);
         self.mtproto_429_cooldown_hits.store(0, Ordering::Relaxed);
         self.socks5_429_cooldown_hits.store(0, Ordering::Relaxed);
+        self.socks5_connections_total.store(0, Ordering::Relaxed);
+        self.socks5_connections_active.store(0, Ordering::Relaxed);
+        self.socks5_bytes_up.store(0, Ordering::Relaxed);
+        self.socks5_bytes_down.store(0, Ordering::Relaxed);
+        self.socks5_errors.store(0, Ordering::Relaxed);
+        self.socks5_auth_failures.store(0, Ordering::Relaxed);
+        self.mtproto_connections_total.store(0, Ordering::Relaxed);
+        self.mtproto_connections_active.store(0, Ordering::Relaxed);
+        self.mtproto_bytes_up.store(0, Ordering::Relaxed);
+        self.mtproto_bytes_down.store(0, Ordering::Relaxed);
+        self.mtproto_errors.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1134,7 +1370,13 @@ macro_rules! lwarn  { ($($a:tt)*) => { $crate::config::log_warn(&format!($($a)*)
 #[macro_export]
 macro_rules! lerror { ($($a:tt)*) => { $crate::config::log_error(&format!($($a)*)) }; }
 #[macro_export]
-macro_rules! ldebug { ($($a:tt)*) => { $crate::config::log_debug(&format!($($a)*)) }; }
+macro_rules! ldebug {
+    ($($a:tt)*) => {
+        if $crate::config::LOG_VERBOSE.load(std::sync::atomic::Ordering::Relaxed) {
+            $crate::config::log_debug(&format!($($a)*));
+        }
+    };
+}
 
 pub fn init_logging(verbose: bool) {
     LOG_VERBOSE.store(verbose, Ordering::Relaxed);
@@ -1228,9 +1470,14 @@ mod secret_tests {
         assert_eq!(*PROXY_SECRET.read(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert_eq!(get_faketls_domain(), DEFAULT_FAKETLS_DOMAIN);
 
-        // 3. ee<32_hex><invalid_hex> falls back to DEFAULT_FAKETLS_DOMAIN.
-        assert!(apply_proxy_secret_input("eebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbzzzz"));
-        assert_eq!(*PROXY_SECRET.read(), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        // 3. ee<32_hex><invalid_domain_hex> must fail without overwriting state.
+        assert!(!apply_proxy_secret_input("eebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbzzzz"));
+        assert!(!apply_proxy_secret_input("eebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2020"));
+        assert!(!apply_proxy_secret_input(&format!(
+            "eebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb{}",
+            hex::encode("bad/domain")
+        )));
+        assert_eq!(*PROXY_SECRET.read(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert_eq!(get_faketls_domain(), DEFAULT_FAKETLS_DOMAIN);
 
         // 4. dd<32_hex> and bare <32_hex> reset domain to DEFAULT_FAKETLS_DOMAIN.
@@ -1290,6 +1537,50 @@ impl Drop for FlowsealPerDcTestGuard {
     fn drop(&mut self) {
         set_flowseal_per_dc_enabled(self.prev_enabled);
         *FLOWSEAL_DC_DOMAINS.write() = self.prev_map.clone();
+    }
+}
+
+#[cfg(test)]
+pub struct MediaRescueTestGuard {
+    _lock: parking_lot::MutexGuard<'static, ()>,
+    prev_split_all: bool,
+    prev_http_fb: bool,
+    prev_gw_mode: i32,
+    prev_safe_hs: bool,
+    prev_stripe: bool,
+}
+
+#[cfg(test)]
+impl MediaRescueTestGuard {
+    pub fn acquire() -> Self {
+        static LOCK: Lazy<parking_lot::Mutex<()>> = Lazy::new(|| parking_lot::Mutex::new(()));
+        let lock = LOCK.lock();
+        let guard = Self {
+            _lock: lock,
+            prev_split_all: is_tls_split_all_domains_enabled(),
+            prev_http_fb: is_ws_http_fallback_enabled(),
+            prev_gw_mode: get_media_gateway_mode(),
+            prev_safe_hs: is_socks5_safe_media_handshake_enabled(),
+            prev_stripe: is_media_cdn_stripe_enabled(),
+        };
+        set_tls_split_all_domains_enabled(false);
+        set_ws_http_fallback_enabled(false);
+        set_media_gateway_mode(MEDIA_GATEWAY_DEFAULT);
+        set_socks5_safe_media_handshake_enabled(false);
+        set_media_cdn_stripe_enabled(false);
+        MEDIA_STRIPE_CURSOR.store(0, Ordering::Relaxed);
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for MediaRescueTestGuard {
+    fn drop(&mut self) {
+        set_tls_split_all_domains_enabled(self.prev_split_all);
+        set_ws_http_fallback_enabled(self.prev_http_fb);
+        set_media_gateway_mode(self.prev_gw_mode);
+        set_socks5_safe_media_handshake_enabled(self.prev_safe_hs);
+        set_media_cdn_stripe_enabled(self.prev_stripe);
     }
 }
 

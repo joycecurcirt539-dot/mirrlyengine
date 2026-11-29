@@ -436,3 +436,30 @@ async fn profile_aware_absolute_idle_timeout_retires_abandoned_flow() {
         std::io::ErrorKind::TimedOut
     );
 }
+
+#[cfg(feature = "heartbeat-test-utils")]
+#[tokio::test]
+async fn ws_close_wakes_bridge_activity_immediately_without_one_second_polling() {
+    use mirrlyengine::ws::RawWebSocket;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (_peer, _) = listener.accept().await.unwrap();
+    let ws = std::sync::Arc::new(RawWebSocket::from_plain_stream_for_heartbeat_test(client));
+    let activity = BridgeActivity::with_ws(ws.clone());
+    let task = tokio::spawn(async move {
+        activity
+            .wait(std::future::pending::<()>(), &CancellationToken::new())
+            .await
+    });
+    tokio::task::yield_now().await;
+    let started = std::time::Instant::now();
+    ws.close().await;
+    let res = tokio::time::timeout(Duration::from_millis(100), task)
+        .await
+        .expect("event-driven close must wake BridgeActivity in < 100ms (no 1s polling delay)")
+        .unwrap();
+    assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+    assert!(started.elapsed() < Duration::from_millis(100));
+}

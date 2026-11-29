@@ -1,5 +1,7 @@
 use crate::config::*;
-use crate::ws::{is_http_status_error, server_name, RawWebSocket, WsError, TLS_CONFIG_CHROME};
+use crate::ws::{
+    get_tls_config_for_fingerprint, is_http_status_error, server_name, RawWebSocket, WsError,
+};
 use once_cell::sync::Lazy;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -572,23 +574,24 @@ fn should_refresh_cfproxy_domains() -> bool {
 pub fn init_cfproxy_domains() {
     let defaults = default_cfproxy_domains();
     let cached = load_cfproxy_domains_from_cache();
+    let cached_count = cached.len();
+    let domains = if cached_count > 0 {
+        merge_cfproxy_domains(&[cached, defaults])
+    } else {
+        defaults
+    };
 
     crate::generation_guard::change_config(|| {
-        let mut cfg = CFPROXY.write();
-        if !cached.is_empty() {
-            let n = cached.len();
-            cfg.domains = merge_cfproxy_domains(&[cached, defaults]);
-            crate::balancer::BALANCER
-                .write()
-                .update_domains_list(&cfg.domains);
-            linfo!(" CF: кеш доменов загружен ({} шт.)", n);
-        } else {
-            cfg.domains = defaults;
-            crate::balancer::BALANCER
-                .write()
-                .update_domains_list(&cfg.domains);
+        {
+            CFPROXY.write().domains = domains.clone();
         }
+        crate::balancer::BALANCER
+            .write()
+            .update_domains_list(&domains);
     });
+    if cached_count > 0 {
+        linfo!(" CF: кеш доменов загружен ({} шт.)", cached_count);
+    }
 }
 
 pub fn start_cfproxy_refresh() {
@@ -720,19 +723,20 @@ async fn fetch_https_text(url_str: &str, timeout: Duration) -> Result<String, St
         let mut last_err = None;
         for ip in ordered_ips {
             let addr = SocketAddr::new(ip, port);
-            match tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr)).await {
-                Ok(Ok(s)) => {
+            match crate::ws::connect_outbound_tcp(&addr, Duration::from_secs(3)).await {
+                Ok(s) => {
                     connected = Some(s);
                     break;
                 }
-                Ok(Err(e)) => last_err = Some(e.to_string()),
-                Err(_) => last_err = Some("TCP connect timeout".to_string()),
+                Err(WsError::Timeout) => last_err = Some("TCP connect timeout".to_string()),
+                Err(e) => last_err = Some(e.compact()),
             }
         }
         let tcp = connected.ok_or_else(|| last_err.unwrap_or_else(|| "TCP connect failed".to_string()))?;
-        crate::platform::configure_socket_platform(&socket2::SockRef::from(&tcp));
 
-        let connector = tokio_rustls::TlsConnector::from(TLS_CONFIG_CHROME.clone());
+        let tls_cfg =
+            get_tls_config_for_fingerprint(crate::recovery::effective_tls_fingerprint());
+        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
         let mut tls = connector
             .connect(server_name(&host), tcp)
             .await
@@ -777,16 +781,21 @@ pub async fn try_refresh_cfproxy_domains() -> bool {
 
     if !new_domains.is_empty() {
         let merged = merge_cfproxy_domains(&[new_domains.clone(), default_cfproxy_domains()]);
-        return crate::generation_guard::change_config_if_current(expected, || {
-            CFPROXY.write().domains = merged.clone();
+        let updated = crate::generation_guard::change_config_if_current(expected, || {
+            {
+                CFPROXY.write().domains = merged.clone();
+            }
             crate::balancer::BALANCER
                 .write()
                 .update_domains_list(&merged);
-            save_cfproxy_domains_to_cache(&merged);
-            linfo!(" CF: список доменов обновлен ({} шт.)", new_domains.len());
             true
         })
         .unwrap_or(false);
+        if updated {
+            save_cfproxy_domains_to_cache(&merged);
+            linfo!(" CF: список доменов обновлен ({} шт.)", new_domains.len());
+        }
+        return updated;
     }
     false
 }
@@ -1065,10 +1074,28 @@ async fn resolve_dual_stack_ips_uncached(
             || CFPROXY.read().user_domain.eq_ignore_ascii_case(domain)
             || crate::config::LAST_SOCKS5_WORKER.read().eq_ignore_ascii_case(domain)
         {
+            // Keep fallback lean when system DNS succeeded: append at most 1 IPv4 + 1 IPv6 Anycast backup
+            // instead of 12 extra fallback IPs that inflate Happy Eyeballs dialing on mobile.
             let anycast = default_cf_anycast_dual_stack();
+            let mut added_v4 = addrs_list.iter().any(|ip| ip.is_ipv4());
+            let mut added_v6 = addrs_list.iter().any(|ip| ip.is_ipv6());
+            let mut backup_v4_added = false;
+            let mut backup_v6_added = false;
             for ip in anycast {
-                if !addrs_list.contains(&ip) {
+                if addrs_list.contains(&ip) {
+                    continue;
+                }
+                if ip.is_ipv4() && (!added_v4 || !backup_v4_added) {
                     addrs_list.push(ip);
+                    added_v4 = true;
+                    backup_v4_added = true;
+                } else if ip.is_ipv6() && (!added_v6 || !backup_v6_added) {
+                    addrs_list.push(ip);
+                    added_v6 = true;
+                    backup_v6_added = true;
+                }
+                if backup_v4_added && backup_v6_added {
+                    break;
                 }
             }
         }
@@ -1186,12 +1213,21 @@ pub async fn cf_connect_domain_with_category(
             );
         }
 
+        let allow_http_fallback = crate::ws::is_tls_enabled()
+            && crate::config::is_ws_http_fallback_enabled()
+            && !path.starts_with("/tcp");
+        let primary_timeout = if allow_http_fallback {
+            phase_timeout.min(Duration::from_millis(2800))
+        } else {
+            phase_timeout
+        };
+
         match crate::ws::ws_connect_happy_eyeballs_ext(
             domain,
             path,
             early_data,
             &addrs_to_dial,
-            phase_timeout,
+            primary_timeout,
         )
         .await
         {
@@ -1202,6 +1238,48 @@ pub async fn cf_connect_domain_with_category(
                 (Some(ws), winner_ip, None)
             }
             Err(e) => {
+                let is_canceled = matches!(e, WsError::Canceled)
+                    || cancel_token.map(|c| c.is_cancelled()).unwrap_or(false);
+                let is_rate_limited =
+                    is_http_status_error(&e, 429) || crate::ws::is_cooldown_error(&e);
+
+                if allow_http_fallback && !is_canceled && !is_rate_limited {
+                    let http_addrs: Vec<SocketAddr> = addrs_to_dial
+                        .iter()
+                        .map(|a| SocketAddr::new(a.ip(), 80))
+                        .collect();
+                    ldebug!(
+                        "CF TLS 443 failed for {} ({}); attempting port 80 HTTP WS rescue",
+                        domain,
+                        e.compact()
+                    );
+                    if let Ok((ws, winner_addr)) =
+                        crate::ws::ws_connect_happy_eyeballs_split_with_tls(
+                            domain,
+                            domain,
+                            path,
+                            early_data,
+                            &http_addrs,
+                            Duration::from_millis(3200),
+                            false,
+                        )
+                        .await
+                    {
+                        let winner_ip = winner_addr.ip().to_string();
+                        crate::linfo!(
+                            "CF HTTP port 80 rescue connected {} -> {}",
+                            domain,
+                            winner_ip
+                        );
+                        set_cached_winner(
+                            expected,
+                            domain,
+                            SocketAddr::new(winner_addr.ip(), default_port),
+                        );
+                        return (Some(ws), winner_ip, None);
+                    }
+                }
+
                 invalidate_winner_host(domain);
                 if is_anycast_fallback {
                     crate::recovery::record_if_current(
@@ -1268,6 +1346,85 @@ pub fn log_cf_conn_error(msg: &str, err: &WsError) {
 /// 3. Falls back to `shared_fallback` ONLY when zero unoccupied non-429 domains exist anywhere.
 ///
 /// Returns normalized base domains (without `kws{dc}.`) that are not currently in 429 cooldown.
+/// Snapshots all canonical base domains currently suppressed by recovery circuit-breaker
+/// or 429 cooldown for `scope`. Acquires `generation_guard::CURRENT`, `CFPROXY`,
+/// `CFPROXY_RECOVERY_CIRCUIT`, and `CFPROXY_429` one at a time (never nested) so callers
+/// can check eligibility inside `BALANCER.write()` without inverting lock order.
+fn snapshot_active_cooldown_keys(scope: ProtoScope) -> std::collections::HashSet<String> {
+    let now = Instant::now();
+    let current_net = crate::generation_guard::current_network();
+    let custom_user_key = {
+        let user_d = CFPROXY.read().user_domain.trim().to_string();
+        canonical_cfproxy_cooldown_key(&user_d)
+    };
+    let mut blocked = std::collections::HashSet::new();
+    {
+        let rec = CFPROXY_RECOVERY_CIRCUIT.read();
+        for (dom, entry) in rec.iter() {
+            if !custom_user_key.is_empty() && dom == &custom_user_key {
+                continue;
+            }
+            if current_net > 0
+                && entry.network_generation > 0
+                && current_net != entry.network_generation
+            {
+                continue;
+            }
+            if entry.until > now {
+                blocked.insert(dom.clone());
+            }
+        }
+    }
+    {
+        let map = CFPROXY_429.read();
+        let prefix = scope.prefix();
+        for (key, state) in map.iter() {
+            let Some(until) = state.until else {
+                continue;
+            };
+            if until <= now {
+                continue;
+            }
+            match scope {
+                ProtoScope::Global => {
+                    if !key.starts_with(ProtoScope::Mtproto.prefix())
+                        && !key.starts_with(ProtoScope::Socks5.prefix())
+                    {
+                        blocked.insert(key.clone());
+                    }
+                }
+                ProtoScope::Mtproto | ProtoScope::Socks5 => {
+                    if let Some(dom) = key.strip_prefix(prefix) {
+                        blocked.insert(dom.to_string());
+                    }
+                }
+            }
+        }
+    }
+    blocked
+}
+
+/// Rotates the top-4 candidate window for media streams when `MEDIA_CDN_STRIPE_ENABLED` is active,
+/// spreading parallel chunk downloads across independent Flowseal Anycast bases to avoid HTTP 429.
+pub fn stripe_rotate_candidates(
+    candidates: &mut [String],
+    is_media: bool,
+    has_explicit_pin: bool,
+) {
+    if !is_media
+        || has_explicit_pin
+        || !crate::config::is_media_cdn_stripe_enabled()
+        || candidates.len() <= 1
+    {
+        return;
+    }
+    let window = candidates.len().min(4);
+    let shift = crate::config::next_media_stripe_index(window);
+    if shift > 0 {
+        candidates[..window].rotate_left(shift);
+    }
+}
+
 pub fn select_flowseal_candidates_for_dc(
     dc: i32,
     is_media: bool,
@@ -1285,11 +1442,15 @@ pub fn select_flowseal_candidates_for_dc(
             return Vec::new();
         }
         let pinned = crate::config::get_flowseal_pinned_domain(effective_dc, is_media);
+        let has_pin = pinned.is_some();
+        let stripe_media = is_media && !has_pin && crate::config::is_media_cdn_stripe_enabled();
         let reserved =
             crate::config::flowseal_pinned_domains_for_other_slots(effective_dc, is_media);
+        let blocked_cooldowns = snapshot_active_cooldown_keys(scope);
 
         // Hold BALANCER.write() across bucket computation + atomic in-flight claim so concurrent
         // Tokio tasks for different DCs can never pick the same unoccupied domain.
+        // Never acquire CURRENT / CFPROXY / cooldown locks inside this critical section.
         let mut bal = crate::balancer::BALANCER.write();
         let buckets = bal.get_domains_for_dc_isolated_buckets(
             effective_dc,
@@ -1302,18 +1463,34 @@ pub fn select_flowseal_candidates_for_dc(
         let filter_eligible = |list: Vec<String>| -> Vec<String> {
             list.into_iter()
                 .filter(|d| {
-                    !d.is_empty()
-                        && cfproxy_429_cooldown_remaining_scoped(d, scope) == Duration::ZERO
+                    if d.is_empty() {
+                        return false;
+                    }
+                    let ck = canonical_cfproxy_cooldown_key(d);
+                    ck.is_empty() || !blocked_cooldowns.contains(&ck)
                 })
                 .collect()
         };
 
         let excl_ok = filter_eligible(buckets.exclusive_primary);
+        let overflow_ok = filter_eligible(buckets.unoccupied_overflow);
         if !excl_ok.is_empty() {
-            let chosen = match max_race_candidates {
+            let mut chosen = match max_race_candidates {
                 Some(max_total) => excl_ok.into_iter().take(max_total).collect::<Vec<_>>(),
                 None => excl_ok,
             };
+            if stripe_media {
+                let target_stripe = max_race_candidates.map(|m| m.min(4)).unwrap_or(4);
+                for extra in &overflow_ok {
+                    if chosen.len() >= target_stripe {
+                        break;
+                    }
+                    if !chosen.contains(extra) {
+                        chosen.push(extra.clone());
+                    }
+                }
+                stripe_rotate_candidates(&mut chosen, is_media, has_pin);
+            }
             // Warm pools dial `chosen[0]`; races dial all of `chosen`.
             let claim_slice = if max_race_candidates.is_some() {
                 &chosen[..]
@@ -1324,23 +1501,41 @@ pub fn select_flowseal_candidates_for_dc(
             return chosen;
         }
 
-        let overflow_ok = filter_eligible(buckets.unoccupied_overflow);
         if !overflow_ok.is_empty() {
             let borrow_cap = match max_race_candidates {
                 Some(max_total) => {
-                    let cap = if overflow_ok.len() > 3 { 2 } else { 1 };
+                    let cap = if stripe_media {
+                        4.min(overflow_ok.len())
+                    } else if overflow_ok.len() > 3 {
+                        2
+                    } else {
+                        1
+                    };
                     cap.min(max_total)
                 }
-                None => 1,
+                None => {
+                    if stripe_media {
+                        4.min(overflow_ok.len())
+                    } else {
+                        1
+                    }
+                }
             };
-            let chosen: Vec<String> = overflow_ok.into_iter().take(borrow_cap).collect();
-            bal.claim_in_flight_domains(effective_dc, is_media, &chosen);
+            let mut chosen: Vec<String> = overflow_ok.into_iter().take(borrow_cap).collect();
+            stripe_rotate_candidates(&mut chosen, is_media, has_pin);
+            let claim_slice = if max_race_candidates.is_some() {
+                &chosen[..]
+            } else {
+                &chosen[..1]
+            };
+            bal.claim_in_flight_domains(effective_dc, is_media, claim_slice);
             return chosen;
         }
 
         // Last resort: zero unoccupied non-429 domains remain anywhere (e.g. tiny domain list).
         // Do not overwrite another slot's ownership claims; just return shared fallback.
-        let shared_ok = filter_eligible(buckets.shared_fallback);
+        let mut shared_ok = filter_eligible(buckets.shared_fallback);
+        stripe_rotate_candidates(&mut shared_ok, is_media, has_pin);
         return match max_race_candidates {
             Some(max_total) => shared_ok.into_iter().take(max_total).collect(),
             None => shared_ok,
@@ -1358,7 +1553,7 @@ pub fn select_flowseal_candidates_for_dc(
         }
     }
 
-    let eligible: Vec<String> = ordered
+    let mut eligible: Vec<String> = ordered
         .into_iter()
         .filter(|d| {
             !d.is_empty() && cfproxy_429_cooldown_remaining_scoped(d, scope) == Duration::ZERO
@@ -1366,6 +1561,7 @@ pub fn select_flowseal_candidates_for_dc(
         .collect();
 
     let Some(max_total) = max_race_candidates else {
+        stripe_rotate_candidates(&mut eligible, is_media, false);
         return eligible;
     };
     if eligible.is_empty() || max_total == 0 {
@@ -1394,6 +1590,7 @@ pub fn select_flowseal_candidates_for_dc(
         }
     }
 
+    stripe_rotate_candidates(&mut selected, is_media, false);
     selected
 }
 
@@ -1459,6 +1656,7 @@ mod tests {
 
     #[test]
     fn test_cfproxy_429_cooldown_clear() {
+        let _guard = crate::config::FlowsealPerDcTestGuard::acquire();
         CFPROXY_429.write().insert(
             "test429.worker.dev".to_string(),
             crate::config::Cfproxy429State {
@@ -1477,6 +1675,7 @@ mod tests {
 
     #[test]
     fn test_interleave_dual_stack_ips() {
+        let _guard = crate::config::FlowsealPerDcTestGuard::acquire();
         let v6_1 = "2606:4700::1".parse::<IpAddr>().unwrap();
         let v6_2 = "2606:4700::2".parse::<IpAddr>().unwrap();
         let v4_1 = "1.1.1.1".parse::<IpAddr>().unwrap();
@@ -1588,6 +1787,7 @@ mod tests {
 
     #[test]
     fn test_mob030_circuit_breaker_network_scoping_and_single_trial() {
+        let _guard = crate::config::FlowsealPerDcTestGuard::acquire();
         let domain = "test-worker.workers.dev";
         clear_cfproxy_429_cooldowns();
 
@@ -1885,6 +2085,58 @@ mod tests {
         assert!(!dc4_on.contains(&"pclead.co.uk".to_string()));
 
         clear_cfproxy_429_cooldowns();
+        crate::balancer::BALANCER.write().reset_ranking();
+    }
+
+    #[test]
+    fn test_flowseal_per_dc_selection_no_deadlock_with_init_domains() {
+        let _guard = FlowsealPerDcTestGuard::acquire();
+        crate::balancer::BALANCER.write().reset_ranking();
+        crate::config::set_flowseal_per_dc_enabled(true);
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handles = Vec::new();
+
+        for worker_idx in 0..4 {
+            let done_clone = done.clone();
+            handles.push(std::thread::spawn(move || {
+                let dc = (worker_idx % 5) + 1;
+                let is_media = worker_idx % 2 == 1;
+                for _ in 0..250 {
+                    if done_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let chosen = select_flowseal_candidates_for_dc(
+                        dc,
+                        is_media,
+                        ProtoScope::Socks5,
+                        Some(3),
+                    );
+                    assert!(!chosen.is_empty());
+                }
+            }));
+        }
+
+        let writer = std::thread::spawn(|| {
+            for _ in 0..150 {
+                init_cfproxy_domains();
+                let _ = crate::generation_guard::advance_network();
+            }
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            writer.join().expect("init_cfproxy_domains thread panicked");
+            for h in handles {
+                h.join().expect("selector thread panicked");
+            }
+            let _ = tx.send(());
+        });
+
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("DEADLOCK detected between select_flowseal_candidates_for_dc and init_cfproxy_domains");
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+
         crate::balancer::BALANCER.write().reset_ranking();
     }
 }

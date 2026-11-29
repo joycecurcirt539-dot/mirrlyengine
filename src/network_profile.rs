@@ -1,4 +1,4 @@
-use crate::config::MOBILE_NETWORK;
+use crate::config::{MOBILE_NETWORK, POWER_SAVE_MODE, SCREEN_ON, SCREEN_WAKE_NOTIFY};
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -79,7 +79,7 @@ impl Default for NetworkProfile {
             transport_sli: TransportSli::default(),
             happy_eyeballs_delay_ms: 0,
             ip_family_preference: crate::platform::default_ip_family_preference().to_string(),
-            websocket_keep_alive_seconds: 60,
+            websocket_keep_alive_seconds: 0,
         }
     }
 }
@@ -145,7 +145,9 @@ impl NetworkProfile {
             "IPV6_FIRST" => "IPV6_FIRST".to_string(),
             _ => "DUAL_STACK".to_string(),
         };
-        self.websocket_keep_alive_seconds = self.websocket_keep_alive_seconds.clamp(15, 120);
+        if self.websocket_keep_alive_seconds > 0 {
+            self.websocket_keep_alive_seconds = self.websocket_keep_alive_seconds.clamp(15, 120);
+        }
         self
     }
 }
@@ -156,19 +158,43 @@ static EFFECTIVE_NETWORK_PROFILE: Lazy<RwLock<NetworkProfile>> =
 pub fn apply_profile(profile: NetworkProfile) -> NetworkProfile {
     let effective = profile.normalized();
     crate::generation_guard::change_profile(effective.generation, || {
-        let (previous_generation, changed, policy_changed) = {
+        let (
+            previous_generation,
+            previous_screen_on,
+            previous_power_save,
+            changed,
+            policy_changed,
+        ) = {
             let mut guard = EFFECTIVE_NETWORK_PROFILE.write();
             let previous_generation = guard.generation;
+            let previous_screen_on = guard.screen_on;
+            let previous_power_save = guard.power_save_mode;
             let changed = *guard != effective;
             let policy_changed = effective.invalidates_background_results(&guard);
             if changed {
                 *guard = effective.clone();
             }
-            (previous_generation, changed, policy_changed)
+            (
+                previous_generation,
+                previous_screen_on,
+                previous_power_save,
+                changed,
+                policy_changed,
+            )
         };
 
         if changed {
             MOBILE_NETWORK.store(effective.cellular || effective.metered, Ordering::Relaxed);
+            SCREEN_ON.store(effective.screen_on, Ordering::Relaxed);
+            POWER_SAVE_MODE.store(effective.power_save_mode, Ordering::Relaxed);
+            if !previous_screen_on && effective.screen_on {
+                SCREEN_WAKE_NOTIFY.notify_waiters();
+            }
+            if previous_screen_on != effective.screen_on
+                || previous_power_save != effective.power_save_mode
+            {
+                crate::config::POWER_STATE_NOTIFY.notify_waiters();
+            }
             if effective.generation != previous_generation {
                 crate::budget::DIAL_BUDGET.notify_generation_change(effective.generation);
                 crate::balancer::BALANCER.write().notify_generation_change(effective.generation);
@@ -226,10 +252,78 @@ pub fn update_generation(generation: u64) {
 
 pub fn update_legacy_transport(is_mobile: bool) {
     let mut profile = get_profile();
+    profile.generation = profile.generation.max(crate::generation_guard::current_network());
     profile.cellular = is_mobile;
     profile.wifi = !is_mobile;
     profile.transport = if is_mobile { "CELLULAR" } else { "WIFI" }.to_string();
     apply_profile(profile);
+}
+
+/// Updates `screen_on` and `power_save_mode` without altering transport or generation.
+/// Returns `true` if `screen_on` transitioned from `false` to `true`.
+pub fn update_runtime_power(screen_on: bool, power_save_mode: bool) -> bool {
+    let mut profile = get_profile();
+    profile.generation = profile.generation.max(crate::generation_guard::current_network());
+    let woke_up = !profile.screen_on && screen_on;
+    if profile.screen_on == screen_on && profile.power_save_mode == power_save_mode {
+        SCREEN_ON.store(screen_on, Ordering::Relaxed);
+        POWER_SAVE_MODE.store(power_save_mode, Ordering::Relaxed);
+        return false;
+    }
+    profile.screen_on = screen_on;
+    profile.power_save_mode = power_save_mode;
+    apply_profile(profile);
+    woke_up
+}
+
+/// Marks `screen_on = true` when `OnScreenWakeup()` is invoked directly by a host.
+pub fn ensure_screen_on() {
+    let mut profile = get_profile();
+    profile.generation = profile.generation.max(crate::generation_guard::current_network());
+    if !profile.screen_on {
+        profile.screen_on = true;
+        apply_profile(profile);
+    } else {
+        SCREEN_ON.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Applies host network state changes (e.g. JNI `nativeOnNetworkStateChanged`), advancing
+/// generation only when the active transport actually changes and avoiding redundant warmups.
+/// Returns `(effective_generation, transport_changed_and_online)`.
+pub fn update_host_network_state(connected: bool, is_wifi: bool, is_cellular: bool) -> (u64, bool) {
+    let mut profile = get_profile();
+    profile.generation = profile.generation.max(crate::generation_guard::current_network());
+    let new_transport = if !connected {
+        "NONE"
+    } else if is_cellular {
+        "CELLULAR"
+    } else if is_wifi {
+        "WIFI"
+    } else {
+        "OTHER"
+    };
+
+    let was_online = profile.validated && !profile.suspended && profile.transport != "NONE";
+    let transport_changed = (was_online != connected) || (profile.transport != new_transport);
+
+    if connected && transport_changed && profile.transport != new_transport {
+        // Advance generation only when transitioning from a previously committed active transport
+        // (or recovering from offline NONE) so stale half-open sockets on the old interface abort.
+        if was_online || profile.transport == "NONE" {
+            profile.generation = profile.generation.saturating_add(1);
+        }
+    }
+
+    profile.validated = connected;
+    profile.suspended = !connected;
+    profile.cellular = connected && is_cellular;
+    profile.wifi = connected && is_wifi && !is_cellular;
+    profile.metered = connected && is_cellular;
+    profile.transport = new_transport.to_string();
+
+    let applied = apply_profile(profile);
+    (applied.generation, connected && transport_changed)
 }
 
 #[cfg(test)]
@@ -326,5 +420,55 @@ mod tests {
         }
         .normalized();
         assert_eq!(above.websocket_keep_alive_seconds, 120);
+
+        let adaptive_zero = NetworkProfile {
+            websocket_keep_alive_seconds: 0,
+            ..NetworkProfile::default()
+        }
+        .normalized();
+        assert_eq!(adaptive_zero.websocket_keep_alive_seconds, 0);
+    }
+
+    #[test]
+    fn host_network_and_screen_power_transitions_avoid_redundant_warmups() {
+        let _flow_guard = crate::config::FlowsealPerDcTestGuard::acquire();
+        // Restore global profile on exit so sibling tests see clean defaults.
+        struct Restore(NetworkProfile);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let mut restored = self.0.clone();
+                restored.generation = restored.generation.max(crate::generation_guard::current_network());
+                apply_profile(restored);
+            }
+        }
+        let _restore = Restore(get_profile());
+
+        let (gen1, changed1) = update_host_network_state(true, false, true);
+        assert!(changed1);
+        assert!(MOBILE_NETWORK.load(Ordering::Relaxed));
+        assert_eq!(get_profile().transport, "CELLULAR");
+
+        // Duplicate cellular callback must NOT advance generation or request another warmup.
+        let (gen2, changed2) = update_host_network_state(true, false, true);
+        assert_eq!(gen2, gen1);
+        assert!(!changed2);
+
+        // Handover to Wi-Fi advances generation and flips MOBILE_NETWORK off.
+        let (gen3, changed3) = update_host_network_state(true, true, false);
+        assert!(gen3 > gen2);
+        assert!(changed3);
+        assert!(!MOBILE_NETWORK.load(Ordering::Relaxed));
+        assert_eq!(get_profile().transport, "WIFI");
+
+        // Screen off -> on transitions SCREEN_ON atomic cleanly without bumping generation.
+        assert!(!update_runtime_power(false, true));
+        assert!(!SCREEN_ON.load(Ordering::Relaxed));
+        assert!(POWER_SAVE_MODE.load(Ordering::Relaxed));
+        assert_eq!(get_profile().generation, gen3);
+
+        assert!(update_runtime_power(true, false));
+        assert!(SCREEN_ON.load(Ordering::Relaxed));
+        assert!(!POWER_SAVE_MODE.load(Ordering::Relaxed));
+        assert_eq!(get_profile().generation, gen3);
     }
 }

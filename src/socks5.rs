@@ -7,7 +7,7 @@ use once_cell::sync::Lazy;
 use sha2::Digest;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -62,17 +62,38 @@ async fn read_exact_bounded(
 }
 
 async fn dial_direct_tcp(target: &str, timeout: Duration) -> Option<TcpStream> {
-    if let Ok(mut addrs) = tokio::net::lookup_host(target).await {
-        if let Some(addr) = addrs.next() {
-            if let Ok(stream) = crate::ws::connect_outbound_tcp(&addr, timeout).await {
-                return Some(stream);
-            }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let addrs: Vec<std::net::SocketAddr> = if let Ok(sa) = target.parse() {
+        vec![sa]
+    } else {
+        match tokio::time::timeout(timeout, tokio::net::lookup_host(target)).await {
+            Ok(Ok(iter)) => iter.collect(),
+            _ => return None,
+        }
+    };
+    if addrs.is_empty() {
+        return None;
+    }
+    let filtered_ips = crate::network_profile::filter_ip_family(
+        addrs.iter().map(|a| a.ip()).collect(),
+    );
+    let candidate_ips = if filtered_ips.is_empty() {
+        addrs.iter().map(|a| a.ip()).collect()
+    } else {
+        filtered_ips
+    };
+    let port = addrs[0].port();
+    for ip in candidate_ips {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let addr = std::net::SocketAddr::new(ip, port);
+        if let Ok(stream) = crate::ws::connect_outbound_tcp(&addr, remaining).await {
+            return Some(stream);
         }
     }
-    tokio::time::timeout(timeout, TcpStream::connect(target))
-        .await
-        .ok()?
-        .ok()
+    None
 }
 
 pub async fn run_socks5_server(
@@ -86,42 +107,26 @@ pub async fn run_socks5_server(
     linfo!("  SOCKS5 Proxy started");
     linfo!("  Address: {}:{}", host, port);
 
-    // Prime the multi-DC warm socket pool for DC2 chat, DC2 media, and DC4 media
-    let initial_user_domain = CFPROXY.read().user_domain.clone();
-    trigger_warm_socks5_pool_prime(initial_user_domain, cancel_root.clone());
+    // Prime at most 1 standby DC2 chat socket when CFPROXY is active and screen is on
+    if CFPROXY_ENABLED.load(Ordering::Relaxed) && crate::config::is_screen_on() {
+        let initial_user_domain = CFPROXY.read().user_domain.clone();
+        trigger_warm_socks5_pool_prime(initial_user_domain, cancel_root.clone());
+    }
     ensure_warm_pool_housekeeper(cancel_root.clone());
 
-    let mut sessions = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            _ = cancel_root.cancelled() => break,
-            _ = sessions.join_next(), if !sessions.is_empty() => {}
-            accept = listener.accept() => {
-                match accept {
-                    Ok((conn, _)) => {
-                        let cancel = cancel_sessions.read().child_token();
-                        sessions.spawn(async move {
-                            handle_socks5_client(conn, cancel).await;
-                        });
-                    }
-                    Err(_) => continue,
-                }
+    crate::platform::run_accept_loop(
+        listener,
+        cancel_root,
+        crate::platform::DEFAULT_MAX_INCOMING_SESSIONS,
+        "SOCKS5",
+        |conn| {
+            let cancel = cancel_sessions.read().child_token();
+            async move {
+                handle_socks5_client(conn, cancel).await;
             }
-        }
-    }
-
-    drop(listener);
-
-    if tokio::time::timeout(Duration::from_secs(2), async {
-        while sessions.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-        lwarn!("SOCKS5 shutdown: aborting sessions that did not drain in time");
-        sessions.abort_all();
-        while sessions.join_next().await.is_some() {}
-    }
+        },
+    )
+    .await;
 
     Ok(())
 }
@@ -132,10 +137,13 @@ async fn handle_socks5_client(
 ) {
     STATS.connections_total.fetch_add(1, Ordering::Relaxed);
     STATS.connections_active.fetch_add(1, Ordering::Relaxed);
+    STATS.socks5_connections_total.fetch_add(1, Ordering::Relaxed);
+    STATS.socks5_connections_active.fetch_add(1, Ordering::Relaxed);
     struct ActiveGuard;
     impl Drop for ActiveGuard {
         fn drop(&mut self) {
             STATS.dec_connections_active();
+            STATS.dec_socks5_connections_active();
         }
     }
     let _guard = ActiveGuard;
@@ -213,14 +221,11 @@ async fn handle_socks5_client(
                 return;
             }
         } else {
+            let auth_failures = STATS.socks5_auth_failures.fetch_add(1, Ordering::Relaxed) + 1;
+            STATS.socks5_errors.fetch_add(1, Ordering::Relaxed);
             lwarn!(
-                "SOCKS5 auth rejected: credentials mismatch (expected user='{}' len={}, got user='{}' len={}; expected pass len={}, got pass len={})",
-                expected_user,
-                expected_user.len(),
-                String::from_utf8_lossy(&uname_buf),
-                uname_buf.len(),
-                expected_pass.len(),
-                pass_buf.len()
+                "SOCKS5 auth rejected: credentials mismatch (failures={})",
+                auth_failures
             );
             let _ = client.write_all(&[0x01, 0xFF]).await;
             return;
@@ -444,8 +449,13 @@ async fn handle_socks5_telegram_client<F, Fut>(
     };
     let is_flowseal = uplink_mode == crate::config::SOCKS5_UPLINK_FLOWSEAL
         || CFPROXY.read().user_domain.is_empty();
+    let is_early_media = lookup_telegram_dc(&target_host)
+        .map(|(d, m)| d == 4 || m)
+        .unwrap_or(false);
+    let effective_optimistic = optimistic
+        && !(is_early_media && crate::config::is_socks5_safe_media_handshake_enabled());
 
-    if optimistic {
+    if effective_optimistic {
         // -- Telegram Host: Immediate SOCKS5 0x00 success reply --
         if client
             .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -462,6 +472,7 @@ async fn handle_socks5_telegram_client<F, Fut>(
         // Reject HTTP transport attempts
         if crate::proxy::is_http_transport(&init_buf[..64]) {
             STATS.connections_http_reject.fetch_add(1, Ordering::Relaxed);
+            STATS.socks5_errors.fetch_add(1, Ordering::Relaxed);
             ldebug!("SOCKS5 rejected HTTP transport on port {}", target_port);
             let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             return;
@@ -604,6 +615,7 @@ async fn handle_socks5_telegram_client<F, Fut>(
 
         if crate::proxy::is_http_transport(&init_buf[..64]) {
             STATS.connections_http_reject.fetch_add(1, Ordering::Relaxed);
+            STATS.socks5_errors.fetch_add(1, Ordering::Relaxed);
             ldebug!("SOCKS5 rejected HTTP transport on port {}", target_port);
             let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             let _ = ws.close().await;
@@ -747,23 +759,46 @@ pub fn resolve_socks5_telegram_destination(
     let effective_media = is_media || detected_media;
 
     if effective_media {
-        // If target host is already an explicit media IP, preserve it
+        let gw_mode = crate::config::get_media_gateway_mode();
+        if gw_mode == crate::config::MEDIA_GATEWAY_FLOWSEAL_220 {
+            if let Some(d) = effective_dc {
+                if d == 2 || d == 4 {
+                    return ("149.154.167.220".to_string(), port);
+                }
+                return (crate::config::canonical_media_ipv4_for_dc(d).to_string(), port);
+            }
+        } else if gw_mode == crate::config::MEDIA_GATEWAY_PASSTHROUGH {
+            if let Ok(ip) = host_trimmed.parse::<std::net::IpAddr>() {
+                if ip.is_ipv4() {
+                    return (host_trimmed.to_string(), port);
+                }
+                if let Some(d) = effective_dc {
+                    let v4_media = if d == 2 || d == 4 {
+                        "149.154.167.220"
+                    } else {
+                        crate::config::canonical_media_ipv4_for_dc(d)
+                    };
+                    return (v4_media.to_string(), port);
+                }
+            }
+        }
+
+        // Default mode: if target host is already an explicit media IP, preserve it
         if host_trimmed.parse::<std::net::IpAddr>().is_ok() && detected_media {
             return (host_trimmed.to_string(), port);
         }
         // Canonical media endpoints
         if let Some(d) = effective_dc {
-            let media_ip = match d {
-                1 => "149.154.175.52",
-                2 => "149.154.167.52",
-                3 => "149.154.175.101",
-                4 => "149.154.167.93",
-                5 => "91.108.56.131",
-                _ => canonical_ipv4_for_dc(d),
-            };
-            return (media_ip.to_string(), port);
+            return (crate::config::canonical_media_ipv4_for_dc(d).to_string(), port);
         }
     } else if let Some(d) = effective_dc {
+        if crate::config::get_media_gateway_mode() == crate::config::MEDIA_GATEWAY_PASSTHROUGH {
+            if let Ok(ip) = host_trimmed.parse::<std::net::IpAddr>() {
+                if ip.is_ipv4() {
+                    return (host_trimmed.to_string(), port);
+                }
+            }
+        }
         return (canonical_ipv4_for_dc(d).to_string(), port);
     }
 
@@ -889,6 +924,8 @@ impl Socks5Slot {
         let mut q = self.queue.lock();
         if q.len() < target {
             q.push_back(entry);
+            drop(q);
+            SOCKS5_POOL_NOTIFY.notify_waiters();
             Ok(())
         } else {
             Err(Box::new(entry))
@@ -901,6 +938,12 @@ impl Socks5Slot {
 
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.load(Ordering::Relaxed)
+    }
+
+    pub fn dec_in_flight(&self, count: usize) {
+        let _ = self.in_flight.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |val| {
+            Some(val.saturating_sub(count))
+        });
     }
 
     pub fn drain_all(&self) -> Vec<Socks5WarmEntry> {
@@ -920,6 +963,47 @@ static SOCKS5_WARM_SLOTS: Lazy<parking_lot::RwLock<HashMap<Socks5WarmKey, Arc<So
         parking_lot::RwLock::new(m)
     });
 
+static SOCKS5_DEMAND_ANCHOR: Lazy<Instant> = Lazy::new(Instant::now);
+static LAST_SOCKS5_DEMAND_MS: AtomicU64 = AtomicU64::new(0);
+static SOCKS5_EVER_DEMANDED: AtomicBool = AtomicBool::new(false);
+static LAST_SOCKS5_TRAFFIC_MS: AtomicU64 = AtomicU64::new(0);
+static SOCKS5_TRAFFIC_SEEN: AtomicBool = AtomicBool::new(false);
+static SOCKS5_POOL_GENERATION: AtomicU64 = AtomicU64::new(0);
+static SOCKS5_POOL_NOTIFY: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
+
+#[inline]
+pub fn record_socks5_demand() {
+    let elapsed_ms = SOCKS5_DEMAND_ANCHOR.elapsed().as_millis() as u64;
+    LAST_SOCKS5_DEMAND_MS.store(elapsed_ms, Ordering::Relaxed);
+    SOCKS5_EVER_DEMANDED.store(true, Ordering::Relaxed);
+}
+
+#[inline]
+fn record_socks5_traffic() {
+    let elapsed_ms = SOCKS5_DEMAND_ANCHOR.elapsed().as_millis() as u64;
+    LAST_SOCKS5_DEMAND_MS.store(elapsed_ms, Ordering::Relaxed);
+    LAST_SOCKS5_TRAFFIC_MS.store(elapsed_ms, Ordering::Relaxed);
+    SOCKS5_EVER_DEMANDED.store(true, Ordering::Relaxed);
+    SOCKS5_TRAFFIC_SEEN.store(true, Ordering::Relaxed);
+}
+
+#[inline]
+fn socks5_demand_idle_for() -> Duration {
+    let now_ms = SOCKS5_DEMAND_ANCHOR.elapsed().as_millis() as u64;
+    let last_ms = LAST_SOCKS5_DEMAND_MS.load(Ordering::Relaxed);
+    Duration::from_millis(now_ms.saturating_sub(last_ms))
+}
+
+#[inline]
+pub fn has_recent_socks5_demand() -> bool {
+    if !SOCKS5_TRAFFIC_SEEN.load(Ordering::Relaxed) {
+        return false;
+    }
+    let now_ms = SOCKS5_DEMAND_ANCHOR.elapsed().as_millis() as u64;
+    let last_ms = LAST_SOCKS5_TRAFFIC_MS.load(Ordering::Relaxed);
+    Duration::from_millis(now_ms.saturating_sub(last_ms)) < Duration::from_secs(120)
+}
+
 pub fn get_warm_slot(key: Socks5WarmKey) -> Arc<Socks5Slot> {
     {
         let r = SOCKS5_WARM_SLOTS.read();
@@ -932,29 +1016,48 @@ pub fn get_warm_slot(key: Socks5WarmKey) -> Arc<Socks5Slot> {
 }
 
 pub fn target_warm_capacity(key: Socks5WarmKey) -> usize {
+    if !crate::config::is_screen_on() || !CFPROXY_ENABLED.load(Ordering::Relaxed) {
+        return 0;
+    }
     let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
+    let active_traffic = has_recent_socks5_demand();
+    let prime_recent =
+        SOCKS5_EVER_DEMANDED.load(Ordering::Relaxed) && socks5_demand_idle_for() < Duration::from_secs(60);
     match (key.dc, key.is_media) {
-        // DC2 chat: default MTProto gateway for messages, ping and notifications
-        (2, false) => if is_mobile { 2 } else { 3 },
-        // DC2 media: personal voice notes, video notes (circles), personal chat media
-        (2, true) => if is_mobile { 3 } else { 4 },
-        // DC4 media: public channels, large files, videos
-        (4, true) => if is_mobile { 3 } else { 4 },
-        // DC1 chat: login, bot sessions
-        (1, false) => 1,
-        // Other DCs (e.g. DC5, DC3) or non-media DC4: keep 1 standby
-        _ => 1,
+        // DC2 chat: 1 standby socket on mobile / startup prime, up to 2 on active Wi-Fi
+        (2, false) => {
+            if active_traffic && !is_mobile {
+                2
+            } else if active_traffic || prime_recent {
+                1
+            } else {
+                0
+            }
+        }
+        // Media slots stay warm only while real SOCKS5 traffic is recently active
+        (2, true) | (4, true) if active_traffic => 1,
+        _ => 0,
     }
 }
 
 pub fn trigger_warm_socks5_refill(user_domain: String, dc: i32, is_media: bool, cancel: CancellationToken) {
+    if !crate::config::is_screen_on() || !CFPROXY_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
     let uplink_mode = crate::config::get_socks5_uplink_mode();
     let is_flowseal = uplink_mode == crate::config::SOCKS5_UPLINK_FLOWSEAL || user_domain.is_empty();
     let key = Socks5WarmKey { dc, is_media };
     let target = target_warm_capacity(key);
+    if target == 0 {
+        return;
+    }
     let slot = get_warm_slot(key);
+    let gen = SOCKS5_POOL_GENERATION.load(Ordering::SeqCst);
 
     spawn_task(async move {
+        if SOCKS5_POOL_GENERATION.load(Ordering::SeqCst) != gen || cancel.is_cancelled() {
+            return;
+        }
         // Atomic batch deficit calculation under slot-level sync lock (<1 us)
         let needed = {
             let current = slot.ready_count();
@@ -983,10 +1086,13 @@ pub fn trigger_warm_socks5_refill(user_domain: String, dc: i32, is_media: bool, 
                 }
                 impl Drop for SlotInFlightGuard {
                     fn drop(&mut self) {
-                        self.slot.in_flight.fetch_sub(1, Ordering::Relaxed);
+                        self.slot.dec_in_flight(1);
                     }
                 }
                 let _guard = SlotInFlightGuard { slot: slot.clone() };
+                if SOCKS5_POOL_GENERATION.load(Ordering::SeqCst) != gen || cancel.is_cancelled() {
+                    return;
+                }
 
                 let timeout = crate::config::adaptive_ws_connect_timeout().max(8.0);
                 let (ws_opt, domain_tag) = if is_flowseal {
@@ -1037,7 +1143,13 @@ pub fn trigger_warm_socks5_refill(user_domain: String, dc: i32, is_media: bool, 
                         if candidates.is_empty() {
                             candidates = crate::cfproxy::default_cfproxy_domains();
                         }
-                        candidates[rand::random::<usize>() % candidates.len()].clone()
+                        if is_media && crate::config::is_media_cdn_stripe_enabled() {
+                            let win = candidates.len().min(4);
+                            let idx = crate::config::next_media_stripe_index(win);
+                            candidates[idx].clone()
+                        } else {
+                            candidates[rand::random::<usize>() % candidates.len()].clone()
+                        }
                     };
 
                     let target_host = format!("kws{}.{}", effective_dc, domain_base);
@@ -1063,7 +1175,7 @@ pub fn trigger_warm_socks5_refill(user_domain: String, dc: i32, is_media: bool, 
                     }
                     (ws, domain_base)
                 } else {
-                    let worker_dst = canonical_ipv4_for_dc(dc);
+                    let worker_dst = crate::config::canonical_worker_dst_for_slot(dc, is_media);
                     let sid = format!("{:016x}", rand::random::<u64>());
                     let media_flag = if is_media { "1" } else { "0" };
                     let path = format!(
@@ -1084,6 +1196,12 @@ pub fn trigger_warm_socks5_refill(user_domain: String, dc: i32, is_media: bool, 
                 };
 
                 if let Some(ws) = ws_opt {
+                    if SOCKS5_POOL_GENERATION.load(Ordering::SeqCst) != gen || cancel.is_cancelled() {
+                        tokio::spawn(async move {
+                            let _ = ws.close().await;
+                        });
+                        return;
+                    }
                     if let Err(entry) = slot.push_if_below(
                         Socks5WarmEntry {
                             ws,
@@ -1110,35 +1228,25 @@ pub fn trigger_warm_socks5_refill(user_domain: String, dc: i32, is_media: bool, 
 }
 
 pub fn trigger_warm_socks5_pool_prime(user_domain: String, cancel: CancellationToken) {
-    let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
-    if is_mobile {
-        // Mobile / Hotspot Staggered Prime:
-        // Do not fire 10-12 concurrent handshakes at once!
-        // Stagger to prevent cellular bufferbloat and modem TX queue exhaustion:
-        let u = user_domain.clone();
-        let c = cancel.clone();
+    if !crate::config::is_screen_on() || !CFPROXY_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let has_traffic = has_recent_socks5_demand();
+    record_socks5_demand();
+    trigger_warm_socks5_refill(user_domain.clone(), 2, false, cancel.clone());
+    if has_traffic {
         spawn_task(async move {
-            // Stage 1: Critical DC2 chat immediately (2 streams)
-            trigger_warm_socks5_refill(u.clone(), 2, false, c.clone());
-            // Stage 2: DC2 media after 120ms stagger (2 streams)
             tokio::time::sleep(Duration::from_millis(120)).await;
-            if c.is_cancelled() { return; }
-            trigger_warm_socks5_refill(u.clone(), 2, true, c.clone());
-            // Stage 3: DC4 media after 250ms stagger (2 streams)
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            if c.is_cancelled() { return; }
-            trigger_warm_socks5_refill(u.clone(), 4, true, c.clone());
+            if cancel.is_cancelled() || !crate::config::is_screen_on() {
+                return;
+            }
+            trigger_warm_socks5_refill(user_domain, 2, true, cancel);
         });
-    } else {
-        // Broadband Wi-Fi Parallel Prime:
-        trigger_warm_socks5_refill(user_domain.clone(), 2, false, cancel.clone());
-        trigger_warm_socks5_refill(user_domain.clone(), 2, true, cancel.clone());
-        trigger_warm_socks5_refill(user_domain.clone(), 4, true, cancel.clone());
-        trigger_warm_socks5_refill(user_domain.clone(), 1, false, cancel.clone());
     }
 }
 
 pub fn clear_socks5_warm_pool() {
+    SOCKS5_POOL_GENERATION.fetch_add(1, Ordering::SeqCst);
     let slots: Vec<Arc<Socks5Slot>> = {
         let r = SOCKS5_WARM_SLOTS.read();
         r.values().cloned().collect()
@@ -1226,21 +1334,46 @@ pub fn ensure_warm_pool_housekeeper(cancel: CancellationToken) {
     spawn_task(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(20));
         loop {
+            let pairs: Vec<(Socks5WarmKey, Arc<Socks5Slot>)> = {
+                let r = SOCKS5_WARM_SLOTS.read();
+                r.iter().map(|(k, v)| (*k, v.clone())).collect()
+            };
+            let pool_notified = SOCKS5_POOL_NOTIFY.notified();
+            tokio::pin!(pool_notified);
+            pool_notified.as_mut().enable();
+            if pairs
+                .iter()
+                .all(|(_, s)| s.ready_count() == 0 && s.in_flight_count() == 0)
+            {
+                // Park completely whenever no warm sockets exist (0 periodic CPU wakeups
+                // whether screen is on or off).
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = &mut pool_notified => {
+                        interval.reset();
+                        continue;
+                    }
+                }
+            }
+
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = interval.tick() => {
-                    let user_domain = CFPROXY.read().user_domain.clone();
                     let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
-                    // On cellular networks, CGNAT drops idle TCP after 15-30s.
-                    // Keep idle sockets bounded to 22s on mobile to avoid dead sockets.
-                    let max_idle = if is_mobile { Duration::from_secs(22) } else { Duration::from_secs(60) };
+                    // Evict expired idle sockets without spawning background replacement dials;
+                    // refills happen strictly on real client traffic demand.
+                    let max_idle = if !crate::config::is_screen_on() || is_mobile {
+                        Duration::from_secs(22)
+                    } else {
+                        Duration::from_secs(60)
+                    };
 
                     let pairs: Vec<(Socks5WarmKey, Arc<Socks5Slot>)> = {
                         let r = SOCKS5_WARM_SLOTS.read();
                         r.iter().map(|(k, v)| (*k, v.clone())).collect()
                     };
 
-                    for (key, slot) in pairs {
+                    for (_key, slot) in &pairs {
                         let dead_entries = {
                             let mut q = slot.queue.lock();
                             let mut alive = VecDeque::new();
@@ -1261,11 +1394,6 @@ pub fn ensure_warm_pool_housekeeper(cancel: CancellationToken) {
                                 let _ = dead.ws.close().await;
                             });
                         }
-
-                        let target = target_warm_capacity(key);
-                        if slot.ready_count() + slot.in_flight_count() < target {
-                            trigger_warm_socks5_refill(user_domain.clone(), key.dc, key.is_media, cancel.clone());
-                        }
                     }
                 }
             }
@@ -1281,6 +1409,7 @@ pub async fn socks5_acquire_upstream_ws(
     init: &[u8],
     cancel_token: &CancellationToken,
 ) -> Option<(RawWebSocket, String)> {
+    record_socks5_traffic();
     let expected = crate::generation_guard::snapshot();
     let (enabled, user_domain) = {
         let cfg = CFPROXY.read();
@@ -1421,7 +1550,11 @@ pub async fn socks5_acquire_upstream_ws(
     let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
     let max_age = if is_mobile { Duration::from_secs(22) } else { Duration::from_secs(45) };
     let slot = get_warm_slot(warm_key);
-    let warm_opt = slot.try_pop_fresh(&user_domain, max_age);
+    let warm_opt = if worker_dst == crate::config::canonical_worker_dst_for_slot(dc, is_media) {
+        slot.try_pop_fresh(&user_domain, max_age)
+    } else {
+        None
+    };
 
     if let Some(ws) = warm_opt {
         if !init.is_empty() {
@@ -1669,6 +1802,7 @@ pub async fn bridge_socks5_ws(
             let n = initial_clt_data.len();
             total_up_clone.fetch_add(n as u64, Ordering::Relaxed);
             STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+            STATS.socks5_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
             if let (Some(ref mut s), Some(ref mut d), Some(ref mut e)) = (&mut splitter, &mut clt_dec, &mut tg_enc) {
                 let frames = s.process(&initial_clt_data, d, e);
                 if !frames.is_empty() {
@@ -1689,10 +1823,7 @@ pub async fn bridge_socks5_ws(
 
         let mut buf = vec![0u8; WS_BRIDGE_CHUNK_SIZE];
         loop {
-            let res = tokio::select! {
-                _ = bridge_cancel_up.cancelled() => break,
-                r = tokio::time::timeout(Duration::from_secs(30), c_read.read(&mut buf)) => r,
-            };
+            let res = activity_up.wait(c_read.read(&mut buf), &bridge_cancel_up).await;
             match res {
                 Ok(Ok(0)) => {
                     activity_up.upload_eof();
@@ -1717,26 +1848,26 @@ pub async fn bridge_socks5_ws(
                     bridge_cancel_up.cancel();
                     break;
                 }
-                Err(_) => {
-                    let idle = ws_up.heartbeat_idle_for();
-                    if idle >= crate::config::profile_aware_absolute_idle_timeout() {
+                Err(wait_err) => {
+                    if wait_err.kind() == std::io::ErrorKind::TimedOut {
+                        let idle = ws_up.heartbeat_idle_for();
                         ldebug!("Bridge WS overall idle timeout exceeded ({}s)", idle.as_secs());
                         let mut r = reason_up.lock();
                         if *r == "Normal" {
                             *r = format!("IdleTimeout({}s)", idle.as_secs());
                         }
-                        bridge_cancel_up.cancel();
-                        break;
                     }
-                    continue;
+                    bridge_cancel_up.cancel();
+                    break;
                 }
                 Ok(Ok(n)) => {
                     activity_up.touch();
                     total_up_clone.fetch_add(n as u64, Ordering::Relaxed);
                     STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                    STATS.socks5_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
 
                     if let (Some(ref mut s), Some(ref mut d), Some(ref mut e)) = (&mut splitter, &mut clt_dec, &mut tg_enc) {
-                        let frames = s.process(&buf[..n], d, e);
+                        let frames = s.process_in_place(&mut buf[..n], d, e);
                         if !frames.is_empty() {
                             let send_res = tokio::select! {
                                 _ = bridge_cancel_up.cancelled() => Err(WsError::Other("cancelled".to_string())),
@@ -1808,6 +1939,7 @@ pub async fn bridge_socks5_ws(
                     bytes_before_stall = bytes_before_stall.saturating_add(n as u64);
                     total_down_clone.fetch_add(n as u64, Ordering::Relaxed);
                     STATS.bytes_down.fetch_add(n as i64, Ordering::Relaxed);
+                    STATS.socks5_bytes_down.fetch_add(n as i64, Ordering::Relaxed);
 
                     if first_rx && n > 0 {
                         first_rx = false;
@@ -1828,7 +1960,7 @@ pub async fn bridge_socks5_ws(
                         if elapsed >= Duration::from_secs(5) {
                             let delta_b = current_total.saturating_sub(last_progress_bytes);
                             let speed = (delta_b as f64 / 1024.0) / elapsed.as_secs_f64();
-                            crate::linfo!(
+                            crate::ldebug!(
                                 "SOCKS5 DC{}{} transfer: rx={:.1} KB ({:.1} KB/s)",
                                 dc,
                                 if is_media { " (media)" } else { "" },
@@ -1916,7 +2048,7 @@ pub async fn bridge_socks5_ws(
     let tx_kb = total_up.load(Ordering::Relaxed) as f64 / 1024.0;
     let avg_speed_kb = if dur_sec > 0.05 { rx_kb / dur_sec } else { 0.0 };
     let reason = close_reason.lock().clone();
-    crate::linfo!(
+    crate::ldebug!(
         "SOCKS5 session ended: DC{}{} (dst={}), dur={:.1}s, rx={:.1} KB, tx={:.1} KB, avg={:.1} KB/s, reason={}",
         dc,
         if is_media { " (media)" } else { "" },
@@ -1939,17 +2071,31 @@ pub async fn bridge_socks5_stream<S>(
 ) where
     S: tokio::io::AsyncReadExt + tokio::io::AsyncWriteExt + Send + Unpin + 'static,
 {
-    if !initial_downlink.is_empty()
-        && bounded_write(&mut client, &initial_downlink, &cancel_token, BRIDGE_WRITE_TIMEOUT)
+    if !initial_downlink.is_empty() {
+        let init_len = initial_downlink.len() as i64;
+        if bounded_write(&mut client, &initial_downlink, &cancel_token, BRIDGE_WRITE_TIMEOUT)
             .await
             .is_err()
-    {
-        return;
+        {
+            return;
+        }
+        STATS.bytes_down.fetch_add(init_len, Ordering::Relaxed);
+        STATS.socks5_bytes_down.fetch_add(init_len, Ordering::Relaxed);
     }
-    let _ = tokio::select! {
+    let copy_res = tokio::select! {
         _ = cancel_token.cancelled() => Ok((0, 0)),
         res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => res,
     };
+    if let Ok((up_b, down_b)) = copy_res {
+        if up_b > 0 {
+            STATS.bytes_up.fetch_add(up_b as i64, Ordering::Relaxed);
+            STATS.socks5_bytes_up.fetch_add(up_b as i64, Ordering::Relaxed);
+        }
+        if down_b > 0 {
+            STATS.bytes_down.fetch_add(down_b as i64, Ordering::Relaxed);
+            STATS.socks5_bytes_down.fetch_add(down_b as i64, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2216,5 +2362,17 @@ mod tests {
         assert_eq!(reply2, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
         drop(client2);
         server_task2.await.unwrap();
+    }
+
+    #[test]
+    fn test_socks5_slot_dec_in_flight_underflow_guard() {
+        let slot = Socks5Slot::new();
+        slot.in_flight.store(2, Ordering::Relaxed);
+        slot.dec_in_flight(1);
+        assert_eq!(slot.in_flight_count(), 1);
+        let _ = slot.drain_all();
+        assert_eq!(slot.in_flight_count(), 0);
+        slot.dec_in_flight(5);
+        assert_eq!(slot.in_flight_count(), 0);
     }
 }

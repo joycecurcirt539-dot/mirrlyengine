@@ -21,6 +21,13 @@ enum {
     MIRRLY_SOCKS5_UPLINK_FLOWSEAL = 1
 };
 
+/** Cloudflare Worker media gateway IP routing modes for SetMediaGatewayMode / GetMediaGatewayMode. */
+enum {
+    MIRRLY_MEDIA_GATEWAY_DEFAULT = 0,
+    MIRRLY_MEDIA_GATEWAY_FLOWSEAL_220 = 1,
+    MIRRLY_MEDIA_GATEWAY_PASSTHROUGH = 2
+};
+
 /** Return codes for StartProxy and StartSocks5Proxy. */
 enum {
     MIRRLY_START_OK = 0,
@@ -103,6 +110,7 @@ void EmergencyKillAllSockets(void);
 void SuspendNetworkSockets(void);
 void WarmupWsPool(void);
 void OnScreenWakeup(void);
+void SetScreenState(int screen_on, int power_save_mode);
 
 int SetMtprotoStandbyPerActiveSlot(int size);
 int SetPoolSize(int size);
@@ -159,8 +167,19 @@ void SetTlsRecordPaddingEnabled(int enabled);
 int IsTlsRecordPaddingEnabled(void);
 void SetTlsClientHelloSplitEnabled(int enabled);
 int IsTlsClientHelloSplitEnabled(void);
+/**
+ * Configures the active TLS fingerprint profile ("chrome", "chrome124", "firefox", "safari", "ios", "randomized", etc.).
+ * Returns 0 on success, -1 if NULL/empty/unsupported.
+ */
+int SetTlsFingerprintProfile(const char* profile);
+/** Caller must free returned string via FreeString(). */
+char* GetTlsFingerprintProfile(void);
 
-void SetSecret(const char* secret);
+/**
+ * Validates and configures the MTProto proxy secret (32 hex, `dd<32_hex>`, or `ee<32_hex><domain_hex>`).
+ * Returns 0 on success, -1 on invalid secret/domain.
+ */
+int SetSecret(const char* secret);
 /** Caller must free returned string via FreeString(). */
 char* GetSecretWithPrefix(void);
 
@@ -169,6 +188,30 @@ void SetSocks5Optimistic(int enabled);
 int IsSocks5Optimistic(void);
 void SetSocks5UplinkMode(int mode);
 int GetSocks5UplinkMode(void);
+
+/* -------------------------------------------------------------------------- */
+/* Media Rescue & Anti-Block Recovery Settings (Opt-in, default 0)            */
+/* -------------------------------------------------------------------------- */
+
+/** [Flowseal CDN + Cloudflare Worker] Splits TLS ClientHello SNI on all domains. */
+void SetTlsSplitAllDomainsEnabled(int enabled);
+int IsTlsSplitAllDomainsEnabled(void);
+
+/** [Flowseal CDN + Cloudflare Worker] Falls back to port 80 plain HTTP WS when TLS 443 fails. */
+void SetWsHttpFallbackEnabled(int enabled);
+int IsWsHttpFallbackEnabled(void);
+
+/** [Cloudflare Worker only] Selects DC2/DC4 media target IP policy (0=Default, 1=149.154.167.220, 2=Passthrough). */
+void SetMediaGatewayMode(int mode);
+int GetMediaGatewayMode(void);
+
+/** [Flowseal CDN + Cloudflare Worker · SOCKS5] Disables optimistic 0x00 reply on media streams only. */
+void SetSocks5SafeMediaHandshakeEnabled(int enabled);
+int IsSocks5SafeMediaHandshakeEnabled(void);
+
+/** [Flowseal CDN only] Stripes concurrent media download streams across top healthy CDN domains to avoid HTTP 429. */
+void SetMediaCdnStripeEnabled(int enabled);
+int IsMediaCdnStripeEnabled(void);
 
 /* -------------------------------------------------------------------------- */
 /* Telemetry & Memory Management                                              */

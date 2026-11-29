@@ -53,6 +53,17 @@ fn engine_uptime_secs() -> u64 {
 }
 
 pub fn build_stats_json() -> String {
+    let socks5_warm = socks5::get_socks5_warm_pool_status();
+    let (mtproto_warm_ready, mtproto_warm_target) = mtproto_state_cell()
+        .try_lock()
+        .and_then(|g| {
+            g.as_ref().map(|s| {
+                let wp = s.pool.warm_pool_status();
+                (wp.ready_total, wp.target_total)
+            })
+        })
+        .unwrap_or((0, 0));
+
     serde_json::json!({
         "connections_total": STATS.connections_total.load(Ordering::Relaxed),
         "connections_active": STATS.connections_active.load(Ordering::Relaxed),
@@ -67,10 +78,32 @@ pub fn build_stats_json() -> String {
         "uptime_secs": engine_uptime_secs(),
         "tls_enabled": ws::is_tls_enabled(),
         "flowseal_per_dc_enabled": config::is_flowseal_per_dc_enabled(),
+        "tls_split_all_domains_enabled": config::is_tls_split_all_domains_enabled(),
+        "ws_http_fallback_enabled": config::is_ws_http_fallback_enabled(),
+        "media_gateway_mode": config::get_media_gateway_mode(),
+        "socks5_safe_media_handshake_enabled": config::is_socks5_safe_media_handshake_enabled(),
+        "media_cdn_stripe_enabled": config::is_media_cdn_stripe_enabled(),
         "mtproto_running": MTPROTO_RUNNING.load(Ordering::Acquire),
         "socks5_running": SOCKS5_RUNNING.load(Ordering::Acquire),
         "mtproto_port": MTPROTO_LISTEN_PORT.load(Ordering::Acquire),
         "socks5_port": SOCKS5_LISTEN_PORT.load(Ordering::Acquire),
+        "socks5_connections_total": STATS.socks5_connections_total.load(Ordering::Relaxed),
+        "socks5_connections_active": STATS.socks5_connections_active.load(Ordering::Relaxed),
+        "socks5_bytes_up": STATS.socks5_bytes_up.load(Ordering::Relaxed),
+        "socks5_bytes_down": STATS.socks5_bytes_down.load(Ordering::Relaxed),
+        "socks5_errors": STATS.socks5_errors.load(Ordering::Relaxed),
+        "socks5_fastpath_hits": STATS.socks5_fastpath_hits.load(Ordering::Relaxed),
+        "socks5_429_hits": STATS.socks5_429_cooldown_hits.load(Ordering::Relaxed),
+        "socks5_warm_ready": socks5_warm.ready_total,
+        "socks5_warm_target": socks5_warm.target_total,
+        "mtproto_connections_total": STATS.mtproto_connections_total.load(Ordering::Relaxed),
+        "mtproto_connections_active": STATS.mtproto_connections_active.load(Ordering::Relaxed),
+        "mtproto_bytes_up": STATS.mtproto_bytes_up.load(Ordering::Relaxed),
+        "mtproto_bytes_down": STATS.mtproto_bytes_down.load(Ordering::Relaxed),
+        "mtproto_errors": STATS.mtproto_errors.load(Ordering::Relaxed),
+        "mtproto_429_hits": STATS.mtproto_429_cooldown_hits.load(Ordering::Relaxed),
+        "mtproto_warm_ready": mtproto_warm_ready,
+        "mtproto_warm_target": mtproto_warm_target,
     })
     .to_string()
 }
@@ -235,6 +268,28 @@ pub unsafe extern "C" fn StartProxy(
     init_crypto_and_panic_hook();
     clear_last_start_error();
 
+    let host = cstr_to_string(c_host);
+    let go_port = port as u16;
+    let _dc_ips_str = cstr_to_string(c_dc_ips);
+    let secret_str = cstr_to_string(c_secret);
+    let is_verbose = verbose != 0;
+
+    let parsed_secret = if secret_str.trim().is_empty() {
+        if !config::has_valid_proxy_secret() {
+            set_last_start_error("MTProto secret is required");
+            return -5;
+        }
+        None
+    } else {
+        match config::parse_proxy_secret_input(&secret_str) {
+            Some(parsed) => Some(parsed),
+            None => {
+                set_last_start_error("Invalid MTProto proxy secret or FakeTLS domain");
+                return -5;
+            }
+        }
+    };
+
     let cell = mtproto_state_cell();
     let mut guard = cell.lock();
 
@@ -247,12 +302,6 @@ pub unsafe extern "C" fn StartProxy(
 
     generation_guard::change_config(|| {});
 
-    let host = cstr_to_string(c_host);
-    let go_port = port as u16;
-    let _dc_ips_str = cstr_to_string(c_dc_ips);
-    let secret_str = cstr_to_string(c_secret);
-    let is_verbose = verbose != 0;
-
     init_logging(is_verbose);
     cfproxy::init_cfproxy_domains();
     cfproxy::clear_doh_cache();
@@ -261,8 +310,8 @@ pub unsafe extern "C" fn StartProxy(
     node_independence::NODE_INDEPENDENCE_TRACKER.write().reset();
     tls_observability::TLS_TRACKER.write().reset();
 
-    if !secret_str.trim().is_empty() {
-        let _ = config::apply_proxy_secret_input(&secret_str);
+    if let Some((sec_hex, domain)) = parsed_secret {
+        config::apply_parsed_proxy_secret(sec_hex, domain);
     }
 
     let dc_opt_map: HashMap<i32, String> = HashMap::new();
@@ -433,12 +482,6 @@ pub unsafe extern "C" fn StartSocks5Proxy(
         }
     };
 
-    let cancel_warm = cancel_tasks.clone();
-    rt.spawn(async move {
-        let user_domain = CFPROXY.read().user_domain.clone();
-        socks5::trigger_warm_socks5_pool_prime(user_domain, cancel_warm);
-    });
-
     *guard = Some(Socks5State {
         handle,
         cancel_tasks,
@@ -546,6 +589,14 @@ pub(crate) fn reset_network_sockets_for_reason(reason: &str) {
         reason
     );
 
+    balancer::BALANCER.write().reset_ranking();
+    node_independence::NODE_INDEPENDENCE_TRACKER.write().reset();
+    socks5::clear_socks5_warm_pool();
+    cfproxy::clear_doh_cache();
+
+    let screen_on = config::is_screen_on();
+    let has_socks_demand = socks5::has_recent_socks5_demand();
+
     {
         let guard = mtproto_state_cell().lock();
         if let Some(ref state) = *guard {
@@ -558,8 +609,12 @@ pub(crate) fn reset_network_sockets_for_reason(reason: &str) {
             old_token.cancel();
             let pool = state.pool.clone();
             runtime().spawn(async move {
-                let map = DC_OPT.read().clone();
-                pool.reset_and_warmup(&map).await;
+                if screen_on {
+                    let map = DC_OPT.read().clone();
+                    pool.reset_and_warmup(&map).await;
+                } else {
+                    pool.reset().await;
+                }
             });
         }
     }
@@ -574,15 +629,12 @@ pub(crate) fn reset_network_sockets_for_reason(reason: &str) {
                 old
             };
             old_token.cancel();
-            let user_domain = CFPROXY.read().user_domain.clone();
-            socks5::trigger_warm_socks5_pool_prime(user_domain, state.cancel_tasks.clone());
+            if screen_on && has_socks_demand {
+                let user_domain = CFPROXY.read().user_domain.clone();
+                socks5::trigger_warm_socks5_pool_prime(user_domain, state.cancel_tasks.clone());
+            }
         }
     }
-
-    balancer::BALANCER.write().reset_ranking();
-    node_independence::NODE_INDEPENDENCE_TRACKER.write().reset();
-    socks5::clear_socks5_warm_pool();
-    cfproxy::clear_doh_cache();
 }
 
 pub(crate) fn reset_network_routing_for_reason_if_current(
@@ -637,9 +689,12 @@ pub extern "C" fn SuspendNetworkSockets() {
 }
 
 /// Add missing idle MTProto sockets without rotating the session token or
-/// closing established bridges. Also primes SOCKS5 warm pool if SOCKS5 is active.
+/// closing established bridges. Also primes SOCKS5 warm pool if SOCKS5 has recent traffic.
 #[no_mangle]
 pub extern "C" fn WarmupWsPool() {
+    if !config::is_screen_on() {
+        return;
+    }
     {
         let guard = mtproto_state_cell().lock();
         if let Some(ref state) = *guard {
@@ -650,7 +705,7 @@ pub extern "C" fn WarmupWsPool() {
             });
         }
     }
-    {
+    if socks5::has_recent_socks5_demand() {
         let guard = socks5_state_cell().lock();
         if let Some(ref state) = *guard {
             let user_domain = CFPROXY.read().user_domain.clone();
@@ -660,12 +715,29 @@ pub extern "C" fn WarmupWsPool() {
 }
 
 /// Predictive screen wakeup hook.
-/// Clears transient cooldowns caused by phone sleep, triggers MTProto prewarm and wakes timers.
+/// Clears transient cooldowns caused by phone sleep, triggers MTProto/SOCKS5 prewarm and wakes timers.
 #[no_mangle]
 pub extern "C" fn OnScreenWakeup() {
     crate::linfo!("OnScreenWakeup: triggering predictive wake and preserving endpoint rate-limit quarantine");
+    network_profile::ensure_screen_on();
+    config::SCREEN_WAKE_NOTIFY.notify_waiters();
+    config::POWER_STATE_NOTIFY.notify_waiters();
     cfproxy::clear_all_recovery_cooldowns();
     WarmupWsPool();
+}
+
+/// Updates host screen visibility and power-saver state (`0` = false, non-zero = true).
+/// When `screen_on` transitions from `0` to `1`, automatically triggers wake cooldown clearing and prewarm.
+#[no_mangle]
+pub extern "C" fn SetScreenState(screen_on: c_int, power_save_mode: c_int) {
+    let is_on = screen_on != 0;
+    let is_saver = power_save_mode != 0;
+    let woke_up = network_profile::update_runtime_power(is_on, is_saver);
+    if woke_up {
+        config::SCREEN_WAKE_NOTIFY.notify_waiters();
+        cfproxy::clear_all_recovery_cooldowns();
+        WarmupWsPool();
+    }
 }
 
 #[no_mangle]
@@ -920,6 +992,157 @@ pub extern "C" fn IsTlsClientHelloSplitEnabled() -> c_int {
     }
 }
 
+/// Option 1 (Flowseal CDN + Cloudflare Worker): Enables TLS ClientHello SNI segmentation on ALL domains.
+#[no_mangle]
+pub extern "C" fn SetTlsSplitAllDomainsEnabled(enabled: c_int) {
+    let flag = enabled != 0;
+    generation_guard::change_config(|| {
+        config::set_tls_split_all_domains_enabled(flag);
+    });
+    crate::linfo!("SetTlsSplitAllDomainsEnabled: enabled={}", flag);
+}
+
+#[no_mangle]
+pub extern "C" fn IsTlsSplitAllDomainsEnabled() -> c_int {
+    if config::is_tls_split_all_domains_enabled() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Configures the active TLS fingerprint profile ("chrome", "chrome124", "firefox", "safari", "ios", "randomized", etc.).
+/// Returns `0` on success, `-1` if `profile` is NULL, empty, or unrecognized.
+#[no_mangle]
+pub unsafe extern "C" fn SetTlsFingerprintProfile(c_profile: *const c_char) -> c_int {
+    if c_profile.is_null() {
+        return -1;
+    }
+    let profile = cstr_to_string(c_profile);
+    let trimmed = profile.trim();
+    if trimmed.is_empty() {
+        return -1;
+    }
+    let (canonical, capability) = ws::classify_fingerprint(trimmed);
+    if capability == ws::FingerprintCapability::UnsupportedFallback {
+        crate::lwarn!(
+            "SetTlsFingerprintProfile: unsupported profile '{}' (keeping '{}')",
+            trimmed,
+            config::get_tls_fingerprint_profile()
+        );
+        return -1;
+    }
+    generation_guard::change_config(|| {
+        config::set_tls_fingerprint_profile(canonical);
+        recovery::reset_tls_fingerprint_epoch();
+    });
+    crate::linfo!(
+        "SetTlsFingerprintProfile: input='{}' canonical='{}'",
+        trimmed,
+        canonical
+    );
+    0
+}
+
+/// Returns the active canonical TLS fingerprint profile name. Caller must free via `FreeString()`.
+#[no_mangle]
+pub extern "C" fn GetTlsFingerprintProfile() -> *mut c_char {
+    let profile = config::get_tls_fingerprint_profile();
+    CString::new(profile).unwrap_or_default().into_raw()
+}
+
+/// Option 2 (Flowseal CDN + Cloudflare Worker): Enables automatic HTTP port 80 WebSocket fallback on `/apiws`.
+#[no_mangle]
+pub extern "C" fn SetWsHttpFallbackEnabled(enabled: c_int) {
+    let flag = enabled != 0;
+    generation_guard::change_config(|| {
+        config::set_ws_http_fallback_enabled(flag);
+        cfproxy::clear_all_recovery_cooldowns();
+    });
+    crate::linfo!("SetWsHttpFallbackEnabled: enabled={}", flag);
+}
+
+#[no_mangle]
+pub extern "C" fn IsWsHttpFallbackEnabled() -> c_int {
+    if config::is_ws_http_fallback_enabled() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Option 3 (Cloudflare Worker only): Configures target Telegram media gateway IP mode
+/// (`0` = Default, `1` = Flowseal `149.154.167.220`, `2` = Client IP Passthrough).
+#[no_mangle]
+pub extern "C" fn SetMediaGatewayMode(mode: c_int) {
+    let mut applied = config::MEDIA_GATEWAY_DEFAULT;
+    let mut changed = false;
+    generation_guard::change_config(|| {
+        let prev = config::get_media_gateway_mode();
+        applied = config::set_media_gateway_mode(mode);
+        if applied != prev {
+            socks5::clear_socks5_warm_pool();
+            changed = true;
+        }
+    });
+    crate::linfo!("SetMediaGatewayMode: mode={}", applied);
+    if changed {
+        refresh_flowseal_pools_after_config_change();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn GetMediaGatewayMode() -> c_int {
+    config::get_media_gateway_mode()
+}
+
+/// Option 4 (Flowseal CDN + Cloudflare Worker · SOCKS5): Enables non-optimistic handshake on media sockets.
+#[no_mangle]
+pub extern "C" fn SetSocks5SafeMediaHandshakeEnabled(enabled: c_int) {
+    let flag = enabled != 0;
+    generation_guard::change_config(|| {
+        config::set_socks5_safe_media_handshake_enabled(flag);
+    });
+    crate::linfo!("SetSocks5SafeMediaHandshakeEnabled: enabled={}", flag);
+}
+
+#[no_mangle]
+pub extern "C" fn IsSocks5SafeMediaHandshakeEnabled() -> c_int {
+    if config::is_socks5_safe_media_handshake_enabled() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Option 5 (Flowseal CDN only): Stripes parallel media download streams across top healthy Anycast CDN domains.
+#[no_mangle]
+pub extern "C" fn SetMediaCdnStripeEnabled(enabled: c_int) {
+    let flag = enabled != 0;
+    let mut changed = false;
+    generation_guard::change_config(|| {
+        let prev = config::is_media_cdn_stripe_enabled();
+        config::set_media_cdn_stripe_enabled(flag);
+        if flag != prev {
+            socks5::clear_socks5_warm_pool();
+            changed = true;
+        }
+    });
+    crate::linfo!("SetMediaCdnStripeEnabled: enabled={}", flag);
+    if changed {
+        refresh_flowseal_pools_after_config_change();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn IsMediaCdnStripeEnabled() -> c_int {
+    if config::is_media_cdn_stripe_enabled() {
+        1
+    } else {
+        0
+    }
+}
+
 /// Promotes a preflight-verified Flowseal Anycast domain for one Telegram DC.
 /// The balancer normalizes `kws{dc}.domain:443` into its base domain; it keeps
 /// the remaining CDN candidates available for the normal Happy Eyeballs race.
@@ -947,26 +1170,29 @@ pub unsafe extern "C" fn PromoteCfproxyDomainForDc(
 }
 
 fn refresh_flowseal_pools_after_config_change() {
+    let screen_on = config::is_screen_on();
+    let enabled = CFPROXY_ENABLED.load(Ordering::Relaxed);
     let pool_opt = mtproto_state_cell().lock().as_ref().map(|s| s.pool.clone());
     if let Some(pool) = pool_opt {
         let dc_opt = DC_OPT.read().clone();
-        let enabled = CFPROXY_ENABLED.load(Ordering::Relaxed);
         let rt = runtime();
         rt.spawn(async move {
             pool.reset().await;
-            if enabled {
+            if enabled && screen_on {
                 pool.prewarm(&dc_opt).await;
             }
         });
     }
 
-    let socks5_cancel = socks5_state_cell()
-        .lock()
-        .as_ref()
-        .map(|s| s.cancel_tasks.clone());
-    if let Some(cancel) = socks5_cancel {
-        let user_domain = CFPROXY.read().user_domain.clone();
-        socks5::trigger_warm_socks5_pool_prime(user_domain, cancel);
+    if screen_on && enabled && socks5::has_recent_socks5_demand() {
+        let socks5_cancel = socks5_state_cell()
+            .lock()
+            .as_ref()
+            .map(|s| s.cancel_tasks.clone());
+        if let Some(cancel) = socks5_cancel {
+            let user_domain = CFPROXY.read().user_domain.clone();
+            socks5::trigger_warm_socks5_pool_prime(user_domain, cancel);
+        }
     }
 }
 
@@ -1106,9 +1332,16 @@ pub extern "C" fn GetFlowsealDcConfigJson() -> *mut c_char {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn SetSecret(c_secret: *const c_char) {
+pub unsafe extern "C" fn SetSecret(c_secret: *const c_char) -> c_int {
+    if c_secret.is_null() {
+        return -1;
+    }
     let s = cstr_to_string(c_secret);
-    let _ = config::apply_proxy_secret_input(&s);
+    if config::apply_proxy_secret_input(&s) {
+        0
+    } else {
+        -1
+    }
 }
 
 #[no_mangle]
@@ -1244,6 +1477,11 @@ pub extern "C" fn GetUsefulRxSliJson() -> *mut c_char {
         "transport": transport_name,
         "tls_enabled": tls_on,
         "flowseal_per_dc_enabled": config::is_flowseal_per_dc_enabled(),
+        "tls_split_all_domains_enabled": config::is_tls_split_all_domains_enabled(),
+        "ws_http_fallback_enabled": config::is_ws_http_fallback_enabled(),
+        "media_gateway_mode": config::get_media_gateway_mode(),
+        "socks5_safe_media_handshake_enabled": config::is_socks5_safe_media_handshake_enabled(),
+        "media_cdn_stripe_enabled": config::is_media_cdn_stripe_enabled(),
         "active_conns": active_conns,
         "connections_total": total_conns,
         "connections_ws": ws_total,
@@ -1450,7 +1688,8 @@ mod jni_bridge {
             Ok(s) => s,
             Err(_) => return jni_new_string(env, "Invalid IP"),
         };
-        let code = StartSocks5Proxy(c_ip.as_ptr(), port, 1);
+        let verbose = if config::LOG_VERBOSE.load(Ordering::Relaxed) { 1 } else { 0 };
+        let code = StartSocks5Proxy(c_ip.as_ptr(), port, verbose);
         if code == 0 {
             std::ptr::null_mut()
         } else {
@@ -1484,7 +1723,8 @@ mod jni_bridge {
             Err(_) => return jni_new_string(env, "Invalid Upstream"),
         };
 
-        let code = StartProxy(c_ip.as_ptr(), port, c_up.as_ptr(), c_sec.as_ptr(), 1);
+        let verbose = if config::LOG_VERBOSE.load(Ordering::Relaxed) { 1 } else { 0 };
+        let code = StartProxy(c_ip.as_ptr(), port, c_up.as_ptr(), c_sec.as_ptr(), verbose);
         if code == 0 {
             std::ptr::null_mut()
         } else {
@@ -1506,8 +1746,6 @@ mod jni_bridge {
         _class: JClass,
     ) {
         ResetNetworkSockets();
-        SuspendNetworkSockets();
-        WarmupWsPool();
     }
 
     #[no_mangle]
@@ -1546,13 +1784,15 @@ mod jni_bridge {
         _class: JClass,
         j_secret: JString,
     ) -> JInt {
+        if j_secret.is_null() {
+            return -1;
+        }
         let secret = jni_get_string(env, j_secret);
         let c_sec = match std::ffi::CString::new(secret) {
             Ok(s) => s,
             Err(_) => return -1,
         };
-        SetSecret(c_sec.as_ptr());
-        0
+        SetSecret(c_sec.as_ptr())
     }
 
     #[no_mangle]
@@ -1560,15 +1800,23 @@ mod jni_bridge {
         _env: JNIEnv,
         _class: JClass,
         connected: JBoolean,
-        _is_wifi: JBoolean,
-        _is_cellular: JBoolean,
+        is_wifi: JBoolean,
+        is_cellular: JBoolean,
     ) -> JLong {
-        if connected != 0 {
-            WarmupWsPool();
+        let is_connected = connected != 0;
+        let (gen, should_warmup) = network_profile::update_host_network_state(
+            is_connected,
+            is_wifi != 0,
+            is_cellular != 0,
+        );
+        if is_connected {
+            if should_warmup && config::is_screen_on() {
+                WarmupWsPool();
+            }
         } else {
             SuspendNetworkSockets();
         }
-        0
+        gen as JLong
     }
 
     #[no_mangle]
@@ -1577,6 +1825,28 @@ mod jni_bridge {
         _class: JClass,
     ) {
         OnScreenWakeup();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeOnScreenStateChanged(
+        _env: JNIEnv,
+        _class: JClass,
+        screen_on: JBoolean,
+        power_save: JBoolean,
+    ) {
+        SetScreenState(
+            if screen_on != 0 { 1 } else { 0 },
+            if power_save != 0 { 1 } else { 0 },
+        );
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetVerboseLogging(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: JBoolean,
+    ) {
+        config::init_logging(enabled != 0);
     }
 
     #[no_mangle]
@@ -1626,11 +1896,19 @@ mod jni_bridge {
 
     #[no_mangle]
     pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetTlsFingerprintProfile(
-        _env: JNIEnv,
+        env: JNIEnv,
         _class: JClass,
-        _j_profile: JString,
+        j_profile: JString,
     ) -> JInt {
-        0
+        if j_profile.is_null() {
+            return -1;
+        }
+        let profile = jni_get_string(env, j_profile);
+        let c_profile = match std::ffi::CString::new(profile) {
+            Ok(s) => s,
+            Err(_) => return -1,
+        };
+        SetTlsFingerprintProfile(c_profile.as_ptr())
     }
 
     #[no_mangle]
@@ -1717,6 +1995,91 @@ mod jni_bridge {
         jni_new_string(env, &json)
     }
 
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetTlsSplitAllDomainsEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: JBoolean,
+    ) {
+        SetTlsSplitAllDomainsEnabled(if enabled != 0 { 1 } else { 0 });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeIsTlsSplitAllDomainsEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> JBoolean {
+        if IsTlsSplitAllDomainsEnabled() != 0 { 1 } else { 0 }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetWsHttpFallbackEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: JBoolean,
+    ) {
+        SetWsHttpFallbackEnabled(if enabled != 0 { 1 } else { 0 });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeIsWsHttpFallbackEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> JBoolean {
+        if IsWsHttpFallbackEnabled() != 0 { 1 } else { 0 }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetMediaGatewayMode(
+        _env: JNIEnv,
+        _class: JClass,
+        mode: JInt,
+    ) {
+        SetMediaGatewayMode(mode);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeGetMediaGatewayMode(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> JInt {
+        GetMediaGatewayMode()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetSocks5SafeMediaHandshakeEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: JBoolean,
+    ) {
+        SetSocks5SafeMediaHandshakeEnabled(if enabled != 0 { 1 } else { 0 });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeIsSocks5SafeMediaHandshakeEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> JBoolean {
+        if IsSocks5SafeMediaHandshakeEnabled() != 0 { 1 } else { 0 }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetMediaCdnStripeEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: JBoolean,
+    ) {
+        SetMediaCdnStripeEnabled(if enabled != 0 { 1 } else { 0 });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeIsMediaCdnStripeEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> JBoolean {
+        if IsMediaCdnStripeEnabled() != 0 { 1 } else { 0 }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1755,8 +2118,20 @@ mod stats_json_tests {
         STATS.connections_active.store(3, Ordering::Relaxed);
         STATS.bytes_up.store(1024, Ordering::Relaxed);
         STATS.bytes_down.store(4096, Ordering::Relaxed);
+        STATS.socks5_connections_total.store(5, Ordering::Relaxed);
+        STATS.socks5_connections_active.store(2, Ordering::Relaxed);
+        STATS.socks5_bytes_up.store(700, Ordering::Relaxed);
+        STATS.socks5_bytes_down.store(3000, Ordering::Relaxed);
+        STATS.mtproto_connections_total.store(2, Ordering::Relaxed);
+        STATS.mtproto_connections_active.store(1, Ordering::Relaxed);
+        STATS.mtproto_bytes_up.store(324, Ordering::Relaxed);
+        STATS.mtproto_bytes_down.store(1096, Ordering::Relaxed);
         STATS.dec_connections_active();
+        STATS.dec_socks5_connections_active();
+        STATS.dec_mtproto_connections_active();
         assert_eq!(STATS.connections_active.load(Ordering::Relaxed), 2);
+        assert_eq!(STATS.socks5_connections_active.load(Ordering::Relaxed), 1);
+        assert_eq!(STATS.mtproto_connections_active.load(Ordering::Relaxed), 0);
 
         let raw = build_stats_json();
         let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
@@ -1764,14 +2139,30 @@ mod stats_json_tests {
         assert_eq!(parsed["connections_active"], 2);
         assert_eq!(parsed["bytes_up"], 1024);
         assert_eq!(parsed["bytes_down"], 4096);
+        assert_eq!(parsed["socks5_connections_total"], 5);
+        assert_eq!(parsed["socks5_connections_active"], 1);
+        assert_eq!(parsed["socks5_bytes_up"], 700);
+        assert_eq!(parsed["socks5_bytes_down"], 3000);
+        assert_eq!(parsed["mtproto_connections_total"], 2);
+        assert_eq!(parsed["mtproto_connections_active"], 0);
+        assert_eq!(parsed["mtproto_bytes_up"], 324);
+        assert_eq!(parsed["mtproto_bytes_down"], 1096);
         assert!(parsed["uptime_secs"].is_u64());
         assert!(parsed["tls_enabled"].is_boolean());
         assert!(parsed["mtproto_running"].is_boolean());
         assert!(parsed["socks5_running"].is_boolean());
+        assert!(parsed["socks5_warm_ready"].is_u64());
+        assert!(parsed["mtproto_warm_ready"].is_u64());
 
         STATS.connections_active.store(0, Ordering::Relaxed);
         STATS.dec_connections_active();
         assert_eq!(STATS.connections_active.load(Ordering::Relaxed), 0);
+        STATS.socks5_connections_active.store(0, Ordering::Relaxed);
+        STATS.dec_socks5_connections_active();
+        assert_eq!(STATS.socks5_connections_active.load(Ordering::Relaxed), 0);
+        STATS.mtproto_connections_active.store(0, Ordering::Relaxed);
+        STATS.dec_mtproto_connections_active();
+        assert_eq!(STATS.mtproto_connections_active.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -1829,5 +2220,97 @@ mod flowseal_ffi_tests {
 
         SetFlowsealPerDcEnabled(0);
         assert_eq!(IsFlowsealPerDcEnabled(), 0);
+    }
+
+    #[test]
+    fn media_rescue_c_ffi_and_routing_behavior() {
+        let _flow_guard = crate::config::FlowsealPerDcTestGuard::acquire();
+        let _rescue_guard = crate::config::MediaRescueTestGuard::acquire();
+
+        // Defaults must be strictly disabled (0) so unaffected users experience zero changes.
+        assert_eq!(IsTlsSplitAllDomainsEnabled(), 0);
+        assert_eq!(IsWsHttpFallbackEnabled(), 0);
+        assert_eq!(GetMediaGatewayMode(), 0);
+        assert_eq!(IsSocks5SafeMediaHandshakeEnabled(), 0);
+        assert_eq!(IsMediaCdnStripeEnabled(), 0);
+
+        // 1. All-domain TLS ClientHello SNI split (Flowseal CDN + custom Worker)
+        assert!(!ws::should_split_tls_sni("kws4.pclead.co.uk"));
+        assert!(!ws::should_split_tls_sni("relay.custom-worker.example"));
+        SetTlsSplitAllDomainsEnabled(1);
+        assert_eq!(IsTlsSplitAllDomainsEnabled(), 1);
+        assert!(ws::should_split_tls_sni("kws4.pclead.co.uk"));
+        assert!(ws::should_split_tls_sni("relay.custom-worker.example"));
+
+        // 2. HTTP Port 80 WebSocket fallback flag
+        SetWsHttpFallbackEnabled(1);
+        assert_eq!(IsWsHttpFallbackEnabled(), 1);
+
+        // 3. Cloudflare Worker Media Gateway modes (0=Default, 1=149.154.167.220, 2=Passthrough)
+        assert_eq!(config::canonical_worker_dst_for_slot(4, true), "149.154.167.93");
+        SetMediaGatewayMode(1);
+        assert_eq!(GetMediaGatewayMode(), 1);
+        assert_eq!(config::canonical_worker_dst_for_slot(4, true), "149.154.167.220");
+        assert_eq!(config::canonical_worker_dst_for_slot(2, true), "149.154.167.220");
+        assert_eq!(config::canonical_worker_dst_for_slot(2, false), "149.154.167.51");
+        let (dst220, p220) =
+            socks5::resolve_socks5_telegram_destination("149.154.167.91", 443, Some(4), true);
+        assert_eq!((dst220.as_str(), p220), ("149.154.167.220", 443));
+
+        SetMediaGatewayMode(2);
+        assert_eq!(GetMediaGatewayMode(), 2);
+        let (dst_pass, _) =
+            socks5::resolve_socks5_telegram_destination("149.154.167.94", 443, Some(4), true);
+        assert_eq!(dst_pass, "149.154.167.94");
+        let (dst_v6, _) = socks5::resolve_socks5_telegram_destination(
+            "2001:67c:4e8:f004::7",
+            443,
+            Some(4),
+            true,
+        );
+        assert_eq!(dst_v6, "149.154.167.220");
+
+        // Invalid gateway mode clamps back to 0 (Default)
+        SetMediaGatewayMode(99);
+        assert_eq!(GetMediaGatewayMode(), 0);
+
+        // 4. SOCKS5 Safe Media Handshake flag
+        SetSocks5SafeMediaHandshakeEnabled(1);
+        assert_eq!(IsSocks5SafeMediaHandshakeEnabled(), 1);
+
+        // 5. Flowseal CDN Media Stripe (Anti-429 rotation across top-4 healthy domains)
+        SetMediaCdnStripeEnabled(1);
+        assert_eq!(IsMediaCdnStripeEnabled(), 1);
+        let base_pool = vec![
+            "stripe1.example".to_string(),
+            "stripe2.example".to_string(),
+            "stripe3.example".to_string(),
+            "stripe4.example".to_string(),
+            "stripe5.example".to_string(),
+        ];
+        let mut heads = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let mut cands = base_pool.clone();
+            cfproxy::stripe_rotate_candidates(&mut cands, true, false);
+            heads.insert(cands[0].clone());
+        }
+        assert_eq!(heads.len(), 4, "4 parallel media streams must stripe across 4 CDN heads");
+
+        // Chat streams (is_media = false) must NOT be stripe-rotated
+        let mut chat_cands = base_pool.clone();
+        cfproxy::stripe_rotate_candidates(&mut chat_cands, false, false);
+        assert_eq!(chat_cands[0], "stripe1.example");
+
+        // Stats JSON exposes all 5 Media Rescue fields
+        let stats_ptr = GetStatsJson();
+        assert!(!stats_ptr.is_null());
+        let stats_raw = unsafe { CStr::from_ptr(stats_ptr).to_string_lossy().into_owned() };
+        unsafe { FreeString(stats_ptr) };
+        let stats_json: serde_json::Value = serde_json::from_str(&stats_raw).unwrap();
+        assert_eq!(stats_json["tls_split_all_domains_enabled"], true);
+        assert_eq!(stats_json["ws_http_fallback_enabled"], true);
+        assert_eq!(stats_json["media_gateway_mode"], 0);
+        assert_eq!(stats_json["socks5_safe_media_handshake_enabled"], true);
+        assert_eq!(stats_json["media_cdn_stripe_enabled"], true);
     }
 }

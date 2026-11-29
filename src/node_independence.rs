@@ -248,8 +248,6 @@ impl NodeIndependenceTracker {
         entry.path_fingerprint = Some(fp);
         entry.success_count = entry.success_count.saturating_add(1);
         entry.consecutive_failures = 0;
-
-        self.recalculate_correlation_scores();
     }
 
     pub fn record_node_stall(&mut self, domain: &str, bytes_transferred: u64) {
@@ -273,8 +271,6 @@ impl NodeIndependenceTracker {
             let path_stat = self.path_stats.entry(fp_key).or_insert((0, 0));
             path_stat.1 = path_stat.1.saturating_add(1);
         }
-
-        self.recalculate_correlation_scores();
     }
 
     pub fn record_node_bytes_transferred(&mut self, domain: &str, bytes: u64) {
@@ -324,27 +320,6 @@ impl NodeIndependenceTracker {
             let fp_key = fp.to_key_string();
             let path_stat = self.path_stats.entry(fp_key).or_insert((0, 0));
             path_stat.1 = path_stat.1.saturating_add(1);
-        }
-
-        self.recalculate_correlation_scores();
-    }
-
-    fn recalculate_correlation_scores(&mut self) {
-        for entry in self.nodes.values_mut() {
-            if let Some(ref fp) = entry.path_fingerprint {
-                let fp_key = fp.to_key_string();
-                if let Some(&(succ, fail)) = self.path_stats.get(&fp_key) {
-                    let total = succ + fail;
-                    if total > 0 {
-                        entry.failure_correlation_score = fail as f64 / total as f64;
-                    } else {
-                        entry.failure_correlation_score = 0.0;
-                    }
-                }
-            } else {
-                // If unprobed but ends with .workers.dev, default correlation if any other workers.dev failed
-                entry.failure_correlation_score = 0.0;
-            }
         }
     }
 
@@ -447,7 +422,7 @@ impl NodeIndependenceTracker {
         nodes.sort_by(|a, b| a.domain.cmp(&b.domain));
 
         let mut path_groups_map: HashMap<String, PathGroupStats> = HashMap::new();
-        for node in &nodes {
+        for node in &mut nodes {
             if let Some(ref fp) = node.path_fingerprint {
                 let key = fp.to_key_string();
                 let entry = path_groups_map.entry(key.clone()).or_insert_with(|| {
@@ -473,6 +448,9 @@ impl NodeIndependenceTracker {
                     }
                 });
                 entry.node_count += 1;
+                node.failure_correlation_score = entry.failure_rate;
+            } else {
+                node.failure_correlation_score = 0.0;
             }
         }
 

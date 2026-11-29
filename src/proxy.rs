@@ -154,6 +154,7 @@ pub struct WsPool {
     cancel_token: CancellationToken,
     cancel_refill: Arc<parking_lot::RwLock<CancellationToken>>,
     generation: AtomicU64,
+    pool_notify: Arc<tokio::sync::Notify>,
 }
 
 impl WsPool {
@@ -165,6 +166,7 @@ impl WsPool {
             cancel_token,
             cancel_refill,
             generation: AtomicU64::new(0),
+            pool_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -348,6 +350,9 @@ impl WsPool {
     }
 
     pub fn trigger_refill(self: &Arc<Self>, slot: DcSlot, state: &Arc<SlotState>) {
+        if !crate::config::is_screen_on() {
+            return;
+        }
         let target = self.target_size(slot);
         if target == 0 {
             return;
@@ -444,7 +449,10 @@ impl WsPool {
                 return;
             }
 
-            let target_dst = canonical_dc_ipv4(effective_dc);
+            let target_dst = crate::config::canonical_worker_dst_for_slot(
+                effective_dc,
+                slot.is_media != 0,
+            );
             let timeout = if is_mobile {
                 crate::config::adaptive_ws_connect_timeout().clamp(3.2, 4.2)
             } else {
@@ -516,6 +524,8 @@ impl WsPool {
                                 tokio::spawn(async move {
                                     let _ = unpushed.ws.close().await;
                                 });
+                            } else {
+                                pool_h.pool_notify.notify_waiters();
                             }
                         } else {
                             tokio::spawn(async move {
@@ -554,8 +564,17 @@ impl WsPool {
                 return;
             }
 
+            let has_pin = per_dc
+                && crate::config::get_flowseal_pinned_domain(effective_dc, is_media).is_some();
+            let stripe_media =
+                is_media && !has_pin && crate::config::is_media_cdn_stripe_enabled();
+
             for i in 0..needed {
-                let domain_base = if per_dc {
+                let domain_base = if stripe_media {
+                    let win = candidates.len().min(4);
+                    let idx = crate::config::next_media_stripe_index(win);
+                    candidates[idx].clone()
+                } else if per_dc {
                     candidates[0].clone()
                 } else {
                     candidates[i % candidates.len()].clone()
@@ -625,6 +644,8 @@ impl WsPool {
                                 tokio::spawn(async move {
                                     let _ = unpushed.ws.close().await;
                                 });
+                            } else {
+                                pool_h.pool_notify.notify_waiters();
                             }
                         } else {
                             tokio::spawn(async move {
@@ -665,10 +686,32 @@ impl WsPool {
     pub fn start_housekeeper(self: &Arc<Self>) {
         let pool = Arc::downgrade(self);
         let cancel = self.cancel_token.clone();
+        let notify = self.pool_notify.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(WS_POOL_HOUSEKEEP_INTERVAL);
             interval.tick().await;
             loop {
+                if let Some(pool_strong) = pool.upgrade() {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if pool_strong.is_drained() {
+                        drop(pool_strong);
+                        // Park completely when all pool slots are empty (0 CPU wakeups
+                        // whether screen is on or off).
+                        tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            _ = &mut notified => {
+                                interval.reset();
+                                continue;
+                            }
+                        }
+                    }
+                    drop(pool_strong);
+                } else {
+                    return;
+                }
+
                 tokio::select! {
                     _ = cancel.cancelled() => return,
                     _ = interval.tick() => {
@@ -681,6 +724,12 @@ impl WsPool {
                 }
             }
         });
+    }
+
+    fn is_drained(&self) -> bool {
+        let map = self.slots.read();
+        map.values()
+            .all(|s| s.ready_count() == 0 && s.in_flight_count() == 0)
     }
 
     async fn clean_idle_sockets(&self) {
@@ -721,6 +770,9 @@ impl WsPool {
     /// Never alters generation of existing flows, never drops active bridges,
     /// and pre-warms 1–2 standby sockets for DC2 / demanded slots if dial budget allows.
     pub async fn prewarm(self: &Arc<Self>, _dc_opt_map: &HashMap<i32, String>) {
+        if !crate::config::is_screen_on() {
+            return;
+        }
         let (enabled, has_user_worker, domains_empty, user_domain) = {
             let cfg = CFPROXY.read();
             (
@@ -741,7 +793,7 @@ impl WsPool {
             .has_free_budget_for(crate::budget::FlowCategory::Background)
             .await
         {
-            crate::linfo!("WsPool::prewarm: skipped (dial budget busy or queued user flow)");
+            crate::ldebug!("WsPool::prewarm: skipped (dial budget busy or queued user flow)");
             return;
         }
 
@@ -749,21 +801,17 @@ impl WsPool {
             let map = self.demand.read();
             map.iter()
                 .filter(|(_, d)| {
-                    d.last_requested.elapsed() < Duration::from_secs(600)
+                    d.last_requested.elapsed() < Duration::from_secs(120)
                 })
                 .map(|(slot, _)| *slot)
                 .collect()
         };
 
-        // Aggressive pre-warm: DC2 chat is the default MTProto gateway for Telegram ping / first connect,
-        // and DC2 media ensures instant photo/voice uploads without cold dials.
+        // Prewarm baseline DC2 chat only when no other slots were recently demanded,
+        // avoiding unneeded DC2 media dials while idle.
         let default_dc2_chat = DcSlot { dc: 2, is_media: 0 };
-        let default_dc2_media = DcSlot { dc: 2, is_media: 1 };
         if !candidate_slots.contains(&default_dc2_chat) {
             candidate_slots.push(default_dc2_chat);
-        }
-        if !candidate_slots.contains(&default_dc2_media) {
-            candidate_slots.push(default_dc2_media);
         }
 
         for slot in candidate_slots {
@@ -883,6 +931,7 @@ pub async fn bridge_ws(
         if !initial_clt_data.is_empty() {
             let n = initial_clt_data.len();
             STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+            STATS.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
 
             if is_worker {
                 let mut chunk = initial_clt_data;
@@ -905,12 +954,49 @@ pub async fn bridge_ws(
 
         let mut buf = vec![0u8; WS_BRIDGE_CHUNK_SIZE];
         loop {
-            let chunk_data: Vec<u8> = if is_faketls {
+            if !is_faketls && is_worker {
+                let read_res = activity_up.wait(conn_read.read(&mut buf), &cancel_up).await;
+                let n = match read_res {
+                    Ok(Ok(0)) => { clean_eof = true; break; },
+                    Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(n)) => n,
+                };
+                activity_up.touch();
+                STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                STATS.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                clt_dec.xor(&mut buf[..n]);
+                tg_enc.xor(&mut buf[..n]);
+                if !matches!(crate::bridge::bounded_io(ws_up.send(&buf[..n]), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(()))) {
+                    break;
+                }
+                continue;
+            }
+
+            if is_faketls {
                 let read_res = activity_up.wait(crate::faketls::read_tls_app_data(&mut conn_read), &cancel_up).await;
-                match read_res {
+                let mut chunk_data = match read_res {
                     Ok(Ok(d)) if !d.is_empty() => d,
                     Ok(Ok(_)) => { clean_eof = true; break; },
                     _ => break,
+                };
+                activity_up.touch();
+                let n = chunk_data.len();
+                STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                STATS.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                if is_worker {
+                    // WsFraming::Tunnel: Cloudflare Worker is a streaming TCP tunnel, not an MTProto packet parser.
+                    clt_dec.xor(&mut chunk_data);
+                    tg_enc.xor(&mut chunk_data);
+                    if !matches!(crate::bridge::bounded_io(ws_up.send(&chunk_data), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(()))) {
+                        break;
+                    }
+                } else {
+                    let frames = splitter.process_in_place(&mut chunk_data, &mut clt_dec, &mut tg_enc);
+                    if !frames.is_empty()
+                        && !matches!(crate::bridge::bounded_io(ws_up.send_batch(&frames), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(())))
+                    {
+                        break;
+                    }
                 }
             } else {
                 let read_res = activity_up.wait(conn_read.read(&mut buf), &cancel_up).await;
@@ -919,25 +1005,10 @@ pub async fn bridge_ws(
                     Ok(Err(_)) | Err(_) => break,
                     Ok(Ok(n)) => n,
                 };
-                buf[..n].to_vec()
-            };
-
-            activity_up.touch();
-            let n = chunk_data.len();
-            STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-
-            if is_worker {
-                // WsFraming::Tunnel: Cloudflare Worker is a streaming TCP tunnel, not an MTProto packet parser.
-                // Forwarding raw chunks directly (bounded to WS_BRIDGE_CHUNK_SIZE = 64 KiB) avoids
-                // accumulating packets > 1 MiB which violates Cloudflare Worker's 1 MiB message limit!
-                let mut chunk = chunk_data;
-                clt_dec.xor(&mut chunk);
-                tg_enc.xor(&mut chunk);
-                if !matches!(crate::bridge::bounded_io(ws_up.send_batch(&[chunk]), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(()))) {
-                    break;
-                }
-            } else {
-                let frames = splitter.process(&chunk_data, &mut clt_dec, &mut tg_enc);
+                activity_up.touch();
+                STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                STATS.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                let frames = splitter.process_in_place(&mut buf[..n], &mut clt_dec, &mut tg_enc);
                 if !frames.is_empty()
                     && !matches!(crate::bridge::bounded_io(ws_up.send_batch(&frames), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(())))
                 {
@@ -980,6 +1051,7 @@ pub async fn bridge_ws(
             let n = data.len();
             bytes_before_stall = bytes_before_stall.saturating_add(n as u64);
             STATS.bytes_down.fetch_add(n as i64, Ordering::Relaxed);
+            STATS.mtproto_bytes_down.fetch_add(n as i64, Ordering::Relaxed);
             if first_rx && n > 0 {
                 first_rx = false;
                 pool_down.record_useful_rx(dc, is_media);
@@ -1066,7 +1138,7 @@ async fn cfproxy_acquire_ws(
         if remaining == Duration::ZERO {
             // Tier 1a: Instant capture from pre-warmed WsPool socket pool (0 ms)
             if let Some((ws, domain)) = pool.get(dc, is_media).await {
-                linfo!(
+                ldebug!(
                     " DC{}{} acquired from WsPool Worker socket pool (0 ms): {}",
                     dc,
                     media_tag(is_media),
@@ -1075,7 +1147,7 @@ async fn cfproxy_acquire_ws(
                 return Some((ws, domain, true));
             }
 
-            let target_dst = canonical_dc_ipv4(effective_dc);
+            let target_dst = crate::config::canonical_worker_dst_for_slot(effective_dc, is_media);
             let session_id = format!("{:016x}", rand::random::<u64>());
             let path = format!(
                 "/apiws?dst={}&dc={}&media={}&sid={}",
@@ -1136,7 +1208,7 @@ async fn cfproxy_acquire_ws(
 
     // Tier 2a: Instant capture from pre-warmed WsPool socket pool (0 ms)
     if let Some((ws, domain)) = pool.get(dc, is_media).await {
-        linfo!(
+        ldebug!(
             " DC{}{} acquired from WsPool socket pool (0 ms): {}",
             dc,
             media_tag(is_media),
@@ -1192,6 +1264,9 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
 
     let effective_dc = DC_OVERRIDES.get(&dc).copied().unwrap_or(dc);
 
+    let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
+    let max_race_targets = if is_mobile { 3 } else { 4 };
+
     // Parallel Anycast CDN targets (kws{effective_dc}.{domain}/apiws)
     let mut candidate_targets: Vec<(String, String)> = Vec::new();
 
@@ -1200,7 +1275,7 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
             effective_dc,
             is_media,
             scope,
-            Some(6),
+            Some(max_race_targets),
         )
         .into_iter()
         .map(|d| (format!("kws{}.{}", effective_dc, d), "/apiws".to_string()))
@@ -1216,24 +1291,32 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
         };
         let diverse_ordered = crate::node_independence::NODE_INDEPENDENCE_TRACKER
             .read()
-            .select_diverse_race_candidates(&candidate_list, 4);
+            .select_diverse_race_candidates(&candidate_list, max_race_targets);
+        let mut base_targets: Vec<String> = Vec::new();
         for d in &diverse_ordered {
             let remaining = cfproxy_429_cooldown_remaining_scoped(d, scope);
             if remaining == Duration::ZERO {
-                let domain = format!("kws{}.{}", effective_dc, d);
-                candidate_targets.push((domain, "/apiws".to_string()));
-            }
-        }
-        for d in &candidate_list {
-            if !diverse_ordered.contains(d)
-                && cfproxy_429_cooldown_remaining_scoped(d, scope) == Duration::ZERO
-            {
-                let domain = format!("kws{}.{}", effective_dc, d);
-                candidate_targets.push((domain, "/apiws".to_string()));
-                if candidate_targets.len() >= 6 {
+                base_targets.push(d.clone());
+                if base_targets.len() >= max_race_targets {
                     break;
                 }
             }
+        }
+        if base_targets.len() < max_race_targets {
+            for d in &candidate_list {
+                if !diverse_ordered.contains(d)
+                    && cfproxy_429_cooldown_remaining_scoped(d, scope) == Duration::ZERO
+                {
+                    base_targets.push(d.clone());
+                    if base_targets.len() >= max_race_targets {
+                        break;
+                    }
+                }
+            }
+        }
+        crate::cfproxy::stripe_rotate_candidates(&mut base_targets, is_media, false);
+        for d in base_targets {
+            candidate_targets.push((format!("kws{}.{}", effective_dc, d), "/apiws".to_string()));
         }
     }
 
@@ -1258,11 +1341,10 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
 
     let (tx, mut rx) =
         tokio::sync::mpsc::channel::<(RawWebSocket, String)>(candidate_targets.len());
-    let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
     let stagger_step = if is_mobile {
-        Duration::from_millis(100)
+        Duration::from_millis(160)
     } else {
-        Duration::from_millis(25)
+        Duration::from_millis(65)
     };
 
     let child_cancel = cancel_token.child_token();
@@ -1382,7 +1464,7 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
                         );
                     }).is_some();
                     if accepted {
-                        linfo!("[{}] endpoint selected: {}", scope, winner_domain);
+                        ldebug!("[{}] endpoint selected: {}", scope, winner_domain);
                         winning_res = Some((ws, winner_domain));
                     } else {
                         let _ = ws.close().await;
@@ -1455,7 +1537,7 @@ pub async fn dispatch_mtproto_uplink(
             cfproxy_acquire_ws(pool, dc, is_media, &cancel_token).await
         {
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
-            linfo!(
+            ldebug!(
                 " DC{}{} connected via {}: {}",
                 dc,
                 media_tag(is_media),
@@ -1507,10 +1589,13 @@ pub async fn handle_client(
 ) {
     STATS.connections_total.fetch_add(1, Ordering::Relaxed);
     STATS.connections_active.fetch_add(1, Ordering::Relaxed);
+    STATS.mtproto_connections_total.fetch_add(1, Ordering::Relaxed);
+    STATS.mtproto_connections_active.fetch_add(1, Ordering::Relaxed);
     struct ActiveGuard;
     impl Drop for ActiveGuard {
         fn drop(&mut self) {
             STATS.dec_connections_active();
+            STATS.dec_mtproto_connections_active();
         }
     }
     let _guard = ActiveGuard;
@@ -1535,6 +1620,11 @@ pub async fn handle_client(
     } else {
         raw_secret_bytes
     };
+    if secret_bytes.len() != 16 {
+        lwarn!("{}: MTProto secret is not configured; rejecting client", label);
+        STATS.mtproto_errors.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
 
     // 1. Read initial 5 bytes to detect FakeTLS vs plain MTProto
     let mut initial_5 = [0u8; 5];
@@ -1563,6 +1653,7 @@ pub async fn handle_client(
         ).await.unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "FakeTLS handshake timeout"))) {
             ldebug!("{}: FakeTLS handshake failed: {}", label, e);
             STATS.connections_bad.fetch_add(1, Ordering::Relaxed);
+            STATS.mtproto_errors.fetch_add(1, Ordering::Relaxed);
             return;
         }
 
@@ -1578,6 +1669,7 @@ pub async fn handle_client(
                 Ok(Ok(d)) if !d.is_empty() => d,
                 _ => {
                     STATS.connections_bad.fetch_add(1, Ordering::Relaxed);
+                    STATS.mtproto_errors.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
             };
@@ -1624,6 +1716,7 @@ pub async fn handle_client(
     let proto = LittleEndian::read_u32(proto_tag);
     if !valid_proto(proto) {
         STATS.connections_bad.fetch_add(1, Ordering::Relaxed);
+        STATS.mtproto_errors.fetch_add(1, Ordering::Relaxed);
         return;
     }
 
@@ -1758,56 +1851,50 @@ pub async fn run_proxy(
     linfo!("  TG WS Proxy started");
     linfo!("  Address: {}:{}", host, port);
 
-    let cancel_stats = cancel_root.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = cancel_stats.cancelled() => return,
-                _ = interval.tick() => {
-                    linfo!(" {}", STATS.summary_ru());
-                }
-            }
-        }
-    });
-
-    let mut sessions = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            _ = cancel_root.cancelled() => {
-                break;
-            }
-            _ = sessions.join_next(), if !sessions.is_empty() => {}
-            accept = listener.accept() => {
-                match accept {
-                    Ok((conn, _)) => {
-                        let p = pool.clone();
-                        let cancel = cancel_sessions.read().child_token();
-                        sessions.spawn(async move {
-                            handle_client(p, conn, cancel).await;
-                        });
+    if LOG_VERBOSE.load(Ordering::Relaxed) {
+        let cancel_stats = cancel_root.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.tick().await;
+            loop {
+                let wake_notified = crate::config::SCREEN_WAKE_NOTIFY.notified();
+                if !crate::config::is_screen_on() {
+                    tokio::select! {
+                        _ = cancel_stats.cancelled() => return,
+                        _ = wake_notified => {
+                            interval.reset();
+                            continue;
+                        }
                     }
-                    Err(_) => {
-                        continue;
+                }
+                tokio::select! {
+                    _ = cancel_stats.cancelled() => return,
+                    _ = interval.tick() => {
+                        if LOG_VERBOSE.load(Ordering::Relaxed) && crate::config::is_screen_on() {
+                            linfo!(" {}", STATS.summary_ru());
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
-    drop(listener);
+    crate::platform::run_accept_loop(
+        listener,
+        cancel_root.clone(),
+        crate::platform::DEFAULT_MAX_INCOMING_SESSIONS,
+        "MTProto",
+        |conn| {
+            let p = pool.clone();
+            let cancel = cancel_sessions.read().child_token();
+            async move {
+                handle_client(p, conn, cancel).await;
+            }
+        },
+    )
+    .await;
+
     cancel_root.cancel();
-    if tokio::time::timeout(Duration::from_secs(2), async {
-        while sessions.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-        lwarn!("MTProto shutdown: aborting sessions that did not drain in time");
-        sessions.abort_all();
-        while sessions.join_next().await.is_some() {}
-    }
     pool.close_all().await;
     Ok(())
 }

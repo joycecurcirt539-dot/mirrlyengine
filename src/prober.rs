@@ -160,17 +160,19 @@ pub async fn ping_tcp_host(host: &str, port: u16, timeout_ms: u64) -> (bool, i64
 
     for target_addr in addrs {
         let t0 = Instant::now();
-        match tokio::time::timeout(budget, tokio::net::TcpStream::connect(target_addr)).await {
-            Ok(Ok(stream)) => {
-                crate::platform::configure_socket_platform(&socket2::SockRef::from(&stream));
+        match crate::ws::connect_outbound_tcp(&target_addr, budget).await {
+            Ok(_stream) => {
                 let rtt = t0.elapsed().as_millis().max(1) as i64;
                 return (true, rtt, target_addr.ip().to_string());
             }
-            Ok(Err(err)) => {
+            Err(crate::ws::WsError::Timeout) => {
+                last_err = "Connection timeout".to_string();
+            }
+            Err(crate::ws::WsError::Io(err)) => {
                 last_err = err.to_string();
             }
-            Err(_) => {
-                last_err = "Connection timeout".to_string();
+            Err(err) => {
+                last_err = err.compact();
             }
         }
     }
@@ -197,20 +199,37 @@ pub async fn ping_worker_endpoint(domain: &str, timeout_ms: u64) -> (String, Opt
     let t0 = Instant::now();
     let probe_res = tokio::time::timeout(total_budget, async {
         for addr in addrs.into_iter().take(4) {
-            let connect_res = tokio::time::timeout(
-                Duration::from_millis(2500),
-                tokio::net::TcpStream::connect(addr),
-            )
-            .await;
-            let Ok(Ok(tcp)) = connect_res else {
+            let Ok(tcp) = crate::ws::connect_outbound_tcp(&addr, Duration::from_millis(2500)).await
+            else {
                 continue;
             };
-            crate::platform::configure_socket_platform(&socket2::SockRef::from(&tcp));
 
             let status = if use_tls {
-                let connector = tokio_rustls::TlsConnector::from(crate::ws::TLS_CONFIG_CHROME.clone());
-                let Ok(tls) = connector.connect(crate::ws::server_name(&clean_host), tcp).await
+                let tls_cfg = crate::ws::get_tls_config_for_fingerprint(
+                    crate::recovery::effective_tls_fingerprint(),
+                );
+                let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+                let split_stream = crate::ws::TlsClientHelloSplitStream::new_with_options(
+                    tcp,
+                    crate::ws::should_split_tls_sni(&clean_host),
+                    Duration::ZERO,
+                    crate::ws::is_tls_record_padding_enabled(),
+                );
+                let Ok(tls) = connector.connect(crate::ws::server_name(&clean_host), split_stream).await
                 else {
+                    if crate::config::is_ws_http_fallback_enabled() && port == 443 {
+                        let fb_addr = SocketAddr::new(addr.ip(), 80);
+                        if let Ok(fb_tcp) = crate::ws::connect_outbound_tcp(
+                            &fb_addr,
+                            Duration::from_millis(2000),
+                        )
+                        .await
+                        {
+                            if let Some(code) = send_http_probe(fb_tcp, &clean_host).await {
+                                return Some(code);
+                            }
+                        }
+                    }
                     continue;
                 };
                 send_http_probe(tls, &clean_host).await
