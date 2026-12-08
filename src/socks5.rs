@@ -332,6 +332,10 @@ async fn handle_socks5_client(
 
     // -- Non-Telegram Host: Direct TCP passthrough --
     if !is_tg {
+        if crate::network_profile::is_network_offline() {
+            let _ = client.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+            return;
+        }
         ldebug!("SOCKS5 passthrough for non-Telegram target {}", target_addr);
         let dial_res = dial_direct_tcp(&target_addr, Duration::from_millis(3000)).await;
         let remote = match dial_res {
@@ -454,6 +458,13 @@ async fn handle_socks5_telegram_client<F, Fut>(
         .unwrap_or(false);
     let effective_optimistic = optimistic
         && !(is_early_media && crate::config::is_socks5_safe_media_handshake_enabled());
+
+    if crate::cfproxy::is_uplink_temporarily_blocked() {
+        let _ = client
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return;
+    }
 
     if effective_optimistic {
         // -- Telegram Host: Immediate SOCKS5 0x00 success reply --
@@ -988,6 +999,14 @@ fn record_socks5_traffic() {
 }
 
 #[inline]
+pub fn clear_socks5_demand() {
+    SOCKS5_TRAFFIC_SEEN.store(false, Ordering::Relaxed);
+    SOCKS5_EVER_DEMANDED.store(false, Ordering::Relaxed);
+    LAST_SOCKS5_DEMAND_MS.store(0, Ordering::Relaxed);
+    LAST_SOCKS5_TRAFFIC_MS.store(0, Ordering::Relaxed);
+}
+
+#[inline]
 fn socks5_demand_idle_for() -> Duration {
     let now_ms = SOCKS5_DEMAND_ANCHOR.elapsed().as_millis() as u64;
     let last_ms = LAST_SOCKS5_DEMAND_MS.load(Ordering::Relaxed);
@@ -1016,7 +1035,10 @@ pub fn get_warm_slot(key: Socks5WarmKey) -> Arc<Socks5Slot> {
 }
 
 pub fn target_warm_capacity(key: Socks5WarmKey) -> usize {
-    if !crate::config::is_screen_on() || !CFPROXY_ENABLED.load(Ordering::Relaxed) {
+    if !crate::config::is_screen_on()
+        || !CFPROXY_ENABLED.load(Ordering::Relaxed)
+        || crate::cfproxy::is_uplink_temporarily_blocked()
+    {
         return 0;
     }
     let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
@@ -1041,7 +1063,10 @@ pub fn target_warm_capacity(key: Socks5WarmKey) -> usize {
 }
 
 pub fn trigger_warm_socks5_refill(user_domain: String, dc: i32, is_media: bool, cancel: CancellationToken) {
-    if !crate::config::is_screen_on() || !CFPROXY_ENABLED.load(Ordering::Relaxed) {
+    if !crate::config::is_screen_on()
+        || !CFPROXY_ENABLED.load(Ordering::Relaxed)
+        || crate::cfproxy::is_uplink_temporarily_blocked()
+    {
         return;
     }
     let uplink_mode = crate::config::get_socks5_uplink_mode();
@@ -1141,7 +1166,7 @@ pub fn trigger_warm_socks5_refill(user_domain: String, dc: i32, is_media: bool, 
                             }
                         }
                         if candidates.is_empty() {
-                            candidates = crate::cfproxy::default_cfproxy_domains();
+                            return;
                         }
                         if is_media && crate::config::is_media_cdn_stripe_enabled() {
                             let win = candidates.len().min(4);
@@ -1153,6 +1178,7 @@ pub fn trigger_warm_socks5_refill(user_domain: String, dc: i32, is_media: bool, 
                     };
 
                     let target_host = format!("kws{}.{}", effective_dc, domain_base);
+                    let dial_t0 = Instant::now();
                     let (ws, _, err_opt) = cf_connect_domain_with_category(
                         &target_host,
                         "/apiws",
@@ -1162,15 +1188,21 @@ pub fn trigger_warm_socks5_refill(user_domain: String, dc: i32, is_media: bool, 
                         Some(&cancel),
                     )
                     .await;
-                    if per_dc {
-                        if ws.is_some() {
-                            crate::balancer::BALANCER
-                                .write()
-                                .ensure_active_domain_if_unset(effective_dc, is_media, &domain_base);
-                        } else if let Some(e) = err_opt {
-                            if crate::ws::is_cooldown_error(&e) {
-                                mark_cfproxy_429_cooldown_scoped(&target_host, ProtoScope::Socks5, &e);
-                            }
+                    if ws.is_some() {
+                        let rtt_ms = dial_t0.elapsed().as_millis().max(1) as u64;
+                        let cur_gen = crate::network_profile::current_generation();
+                        let mut bal = crate::balancer::BALANCER.write();
+                        bal.record_probe_rtt(
+                            cur_gen,
+                            effective_dc,
+                            is_media,
+                            &domain_base,
+                            rtt_ms,
+                        );
+                        bal.ensure_active_domain_if_unset(effective_dc, is_media, &domain_base);
+                    } else if let Some(e) = err_opt {
+                        if crate::ws::is_cooldown_error(&e) {
+                            mark_cfproxy_429_cooldown_scoped(&target_host, ProtoScope::Socks5, &e);
                         }
                     }
                     (ws, domain_base)
@@ -1228,7 +1260,10 @@ pub fn trigger_warm_socks5_refill(user_domain: String, dc: i32, is_media: bool, 
 }
 
 pub fn trigger_warm_socks5_pool_prime(user_domain: String, cancel: CancellationToken) {
-    if !crate::config::is_screen_on() || !CFPROXY_ENABLED.load(Ordering::Relaxed) {
+    if !crate::config::is_screen_on()
+        || !CFPROXY_ENABLED.load(Ordering::Relaxed)
+        || crate::cfproxy::is_uplink_temporarily_blocked()
+    {
         return;
     }
     let has_traffic = has_recent_socks5_demand();
@@ -1237,7 +1272,10 @@ pub fn trigger_warm_socks5_pool_prime(user_domain: String, cancel: CancellationT
     if has_traffic {
         spawn_task(async move {
             tokio::time::sleep(Duration::from_millis(120)).await;
-            if cancel.is_cancelled() || !crate::config::is_screen_on() {
+            if cancel.is_cancelled()
+                || !crate::config::is_screen_on()
+                || crate::cfproxy::is_uplink_temporarily_blocked()
+            {
                 return;
             }
             trigger_warm_socks5_refill(user_domain, 2, true, cancel);
@@ -1281,7 +1319,7 @@ pub fn get_socks5_warm_pool_status() -> Socks5WarmPoolStatus {
         let cfg = CFPROXY.read();
         (CFPROXY_ENABLED.load(Ordering::Relaxed), cfg.user_domain.trim().to_string())
     };
-    if !enabled {
+    if !enabled || !crate::SOCKS5_RUNNING.load(Ordering::Acquire) {
         return Socks5WarmPoolStatus {
             ready_total: 0,
             target_total: 0,
@@ -1332,7 +1370,7 @@ pub fn get_socks5_warm_pool_status() -> Socks5WarmPoolStatus {
 
 pub fn ensure_warm_pool_housekeeper(cancel: CancellationToken) {
     spawn_task(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(20));
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
             let pairs: Vec<(Socks5WarmKey, Arc<Socks5Slot>)> = {
                 let r = SOCKS5_WARM_SLOTS.read();
@@ -1363,9 +1401,9 @@ pub fn ensure_warm_pool_housekeeper(cancel: CancellationToken) {
                     // Evict expired idle sockets without spawning background replacement dials;
                     // refills happen strictly on real client traffic demand.
                     let max_idle = if !crate::config::is_screen_on() || is_mobile {
-                        Duration::from_secs(22)
+                        Duration::from_secs(55)
                     } else {
-                        Duration::from_secs(60)
+                        Duration::from_secs(90)
                     };
 
                     let pairs: Vec<(Socks5WarmKey, Arc<Socks5Slot>)> = {
@@ -1428,12 +1466,15 @@ pub async fn socks5_acquire_upstream_ws(
 
     // ── Anycast CDN Flowseal Uplink ──
     if is_flowseal {
+        if crate::network_profile::is_network_offline() {
+            return None;
+        }
         let effective_dc = DC_OVERRIDES.get(&dc).copied().unwrap_or(dc);
         let key = Socks5WarmKey { dc: effective_dc, is_media };
         let slot = get_warm_slot(key);
 
         let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
-        let max_age = if is_mobile { Duration::from_secs(22) } else { Duration::from_secs(45) };
+        let max_age = if is_mobile { Duration::from_secs(55) } else { Duration::from_secs(90) };
         let warm_opt = slot.try_pop_fresh_any(max_age);
 
         let (ws, winner_domain) = if let Some((ws, domain)) = warm_opt {
@@ -1445,12 +1486,13 @@ pub async fn socks5_acquire_upstream_ws(
             );
             (ws, domain)
         } else {
+            let uplink_lease = crate::cfproxy::try_acquire_uplink_dial()?;
             ldebug!(
                 "SOCKS5 Flowseal Anycast race attempt -> DC{}{}",
                 effective_dc,
                 if is_media { " (media)" } else { "" }
             );
-            let race_res = crate::proxy::cfproxy_acquire_raw_ws_race(
+            let (race_res, any_unreachable) = crate::proxy::cfproxy_acquire_raw_ws_race_with_status(
                 effective_dc,
                 is_media,
                 ProtoScope::Socks5,
@@ -1458,8 +1500,14 @@ pub async fn socks5_acquire_upstream_ws(
             )
             .await;
             match race_res {
-                Some(r) => r,
+                Some(r) => {
+                    uplink_lease.finish_success();
+                    r
+                }
                 None => {
+                    if !cancel_token.is_cancelled() {
+                        uplink_lease.finish_failure(expected.network, any_unreachable);
+                    }
                     lwarn!(
                         "SOCKS5 Flowseal upstream unavailable for DC{}{}; suppressing unproxied TCP fallback",
                         effective_dc,
@@ -1546,9 +1594,12 @@ pub async fn socks5_acquire_upstream_ws(
     }
 
     // Fast-path: Check if we have a warm pre-connected socket for target (DC, media) (0 ms acquisition)
+    if crate::network_profile::is_network_offline() {
+        return None;
+    }
     let warm_key = Socks5WarmKey { dc, is_media };
     let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
-    let max_age = if is_mobile { Duration::from_secs(22) } else { Duration::from_secs(45) };
+    let max_age = if is_mobile { Duration::from_secs(55) } else { Duration::from_secs(90) };
     let slot = get_warm_slot(warm_key);
     let warm_opt = if worker_dst == crate::config::canonical_worker_dst_for_slot(dc, is_media) {
         slot.try_pop_fresh(&user_domain, max_age)
@@ -1582,6 +1633,8 @@ pub async fn socks5_acquire_upstream_ws(
         }
     }
 
+    let uplink_lease = crate::cfproxy::try_acquire_uplink_dial()?;
+
     ldebug!(
         "SOCKS5 custom worker {} attempt -> DC{}{} (dst={})",
         user_domain,
@@ -1614,13 +1667,17 @@ pub async fn socks5_acquire_upstream_ws(
 
     let (mut ws_opt, mut resolved_ip, mut err_opt) = dial_res;
 
-    // Fast local retry on transient connection failure (unless 429 or cancelled)
+    // Fast local retry on transient connection failure (never when 429, cancelled, offline, or unreachable)
     if ws_opt.is_none() && !cancel_token.is_cancelled() {
         let is_429 = err_opt.as_ref().map(|e| is_http_status_error(e, 429)).unwrap_or(false);
-        if !is_429 {
+        let is_unreachable = crate::network_profile::is_network_offline()
+            || err_opt
+                .as_ref()
+                .is_some_and(crate::ws::is_network_unreachable_error);
+        if !is_429 && !is_unreachable {
             ldebug!("SOCKS5 custom worker {} initial dial failed; retrying once...", user_domain);
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if !cancel_token.is_cancelled() {
+            if !cancel_token.is_cancelled() && !crate::network_profile::is_network_offline() {
                 let retry_res = cf_connect_domain_with_category(
                     &fp_worker,
                     &fp_path,
@@ -1637,6 +1694,7 @@ pub async fn socks5_acquire_upstream_ws(
     }
 
     if let Some(ws) = ws_opt {
+        uplink_lease.finish_success();
         if !crate::generation_guard::is_current(expected) {
             ldebug!("SOCKS5 dial completed but network generation changed; dropping stale socket");
             let _ = ws.close().await;
@@ -1673,6 +1731,11 @@ pub async fn socks5_acquire_upstream_ws(
             trigger_warm_socks5_refill(user_domain.clone(), dc, is_media, cancel_token.clone());
             return Some((ws, user_domain.clone()));
         }
+    } else if !cancel_token.is_cancelled() {
+        let is_unreachable = err_opt
+            .as_ref()
+            .is_some_and(crate::ws::is_network_unreachable_error);
+        uplink_lease.finish_failure(expected.network, is_unreachable);
     }
 
     if let Some(e) = err_opt {
@@ -1822,8 +1885,11 @@ pub async fn bridge_socks5_ws(
         }
 
         let mut buf = vec![0u8; WS_BRIDGE_CHUNK_SIZE];
+        let mut split_scratch = Vec::with_capacity(4096);
+        let mut split_ranges: Vec<(bool, usize, usize)> = Vec::with_capacity(16);
+        let mut waiter_up = activity_up.waiter();
         loop {
-            let res = activity_up.wait(c_read.read(&mut buf), &bridge_cancel_up).await;
+            let res = waiter_up.wait(c_read.read(&mut buf), &bridge_cancel_up).await;
             match res {
                 Ok(Ok(0)) => {
                     activity_up.upload_eof();
@@ -1867,11 +1933,11 @@ pub async fn bridge_socks5_ws(
                     STATS.socks5_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
 
                     if let (Some(ref mut s), Some(ref mut d), Some(ref mut e)) = (&mut splitter, &mut clt_dec, &mut tg_enc) {
-                        let frames = s.process_in_place(&mut buf[..n], d, e);
-                        if !frames.is_empty() {
+                        s.process_in_place_into(&mut buf[..n], d, e, &mut split_scratch, &mut split_ranges);
+                        if !split_ranges.is_empty() {
                             let send_res = tokio::select! {
                                 _ = bridge_cancel_up.cancelled() => Err(WsError::Other("cancelled".to_string())),
-                                r = ws_up.send_batch(&frames) => r,
+                                r = ws_up.send_ranges(&buf[..n], &split_scratch, &split_ranges) => r,
                             };
                             if let Err(e) = send_res {
                                 ldebug!("Bridge WS upstream send_batch error: {:?}", e);
@@ -1923,14 +1989,16 @@ pub async fn bridge_socks5_ws(
         let mut first_rx = true;
         let base_domain = crate::balancer::normalize_domain(&down_dst);
         let cur_gen = crate::network_profile::current_generation();
+        let mut waiter_down = activity.waiter();
+        let mut data = Vec::with_capacity(64 * 1024);
 
         loop {
-            let res = activity
-                .wait(ws_down.recv(), &bridge_cancel_down)
+            let res = waiter_down
+                .wait(ws_down.recv_into(&mut data), &bridge_cancel_down)
                 .await
                 .unwrap_or_else(|error| Err(WsError::Io(error)));
             match res {
-                Ok(data) => {
+                Ok(()) => {
                     if data.is_empty() {
                         continue;
                     }
@@ -1980,6 +2048,9 @@ pub async fn bridge_socks5_ws(
                         *reason_down.lock() = format!("ClientWriteErr({})", e);
                         bridge_cancel_down.cancel();
                         break;
+                    }
+                    if data.capacity() > 512 * 1024 {
+                        data = Vec::with_capacity(64 * 1024);
                     }
                 }
                 Err(WsError::Timeout) => {

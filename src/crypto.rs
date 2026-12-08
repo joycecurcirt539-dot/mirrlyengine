@@ -206,6 +206,93 @@ impl MsgSplitter {
         parts
     }
 
+    /// Zero-allocation variant of [`Self::process_in_place`] for hot-path bridges.
+    /// Fast-path packets remain in-place inside `chunk` and are indexed as `(true, start, end)` in `ranges`;
+    /// reassembled slow-path packets are appended to `scratch` and indexed as `(false, start, end)`.
+    pub fn process_in_place_into(
+        &mut self,
+        chunk: &mut [u8],
+        clt_dec: &mut TrackedStream,
+        tg_enc: &mut TrackedStream,
+        scratch: &mut Vec<u8>,
+        ranges: &mut Vec<(bool, usize, usize)>,
+    ) {
+        scratch.clear();
+        ranges.clear();
+        if chunk.is_empty() {
+            return;
+        }
+
+        clt_dec.xor(chunk);
+
+        if self.disabled {
+            tg_enc.xor(chunk);
+            ranges.push((true, 0, chunk.len()));
+            return;
+        }
+
+        if self.read_pos == self.plain_buf.len() {
+            if !self.plain_buf.is_empty() {
+                self.plain_buf.clear();
+            }
+            self.read_pos = 0;
+
+            let mut offset = 0usize;
+            while offset < chunk.len() {
+                let rem = &mut chunk[offset..];
+                let pkt_len = next_packet_len_slice(self.proto_type, rem);
+                if pkt_len < 0 {
+                    self.plain_buf.extend_from_slice(rem);
+                    break;
+                }
+                if pkt_len <= 0 || pkt_len > MAX_MTPROTO_PACKET_LEN {
+                    self.disabled = true;
+                    tg_enc.xor(rem);
+                    ranges.push((true, offset, chunk.len()));
+                    break;
+                }
+                let pkt_len = pkt_len as usize;
+                tg_enc.xor(&mut rem[..pkt_len]);
+                ranges.push((true, offset, offset + pkt_len));
+                offset += pkt_len;
+            }
+            return;
+        }
+
+        self.plain_buf.extend_from_slice(chunk);
+
+        while self.read_pos < self.plain_buf.len() {
+            let pkt_len = next_packet_len_slice(self.proto_type, &self.plain_buf[self.read_pos..]);
+            if pkt_len < 0 {
+                break;
+            }
+            if pkt_len <= 0 || pkt_len > MAX_MTPROTO_PACKET_LEN {
+                self.disabled = true;
+                let s = scratch.len();
+                scratch.extend_from_slice(&self.plain_buf[self.read_pos..]);
+                self.plain_buf.clear();
+                self.read_pos = 0;
+                tg_enc.xor(&mut scratch[s..]);
+                ranges.push((false, s, scratch.len()));
+                return;
+            }
+            let pkt_len = pkt_len as usize;
+            let s = scratch.len();
+            scratch.extend_from_slice(&self.plain_buf[self.read_pos..self.read_pos + pkt_len]);
+            self.read_pos += pkt_len;
+            tg_enc.xor(&mut scratch[s..]);
+            ranges.push((false, s, scratch.len()));
+        }
+
+        if self.read_pos >= self.plain_buf.len() {
+            self.plain_buf.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= 32 * 1024 {
+            self.plain_buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
     /// Processes incoming encrypted chunk from client socket (delegates to [`Self::process_in_place`]).
     pub fn process(
         &mut self,

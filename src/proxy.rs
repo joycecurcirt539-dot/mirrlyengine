@@ -259,11 +259,19 @@ impl WsPool {
             .clone()
     }
 
+    pub fn has_any_ready(&self) -> bool {
+        let map = self.slots.read();
+        map.values().any(|s| s.ready_count() > 0)
+    }
+
     pub async fn get(
         self: &Arc<Self>,
         dc: i32,
         is_media: bool,
     ) -> Option<(Arc<RawWebSocket>, String)> {
+        if crate::network_profile::is_network_offline() {
+            return None;
+        }
         let slot = DcSlot {
             dc,
             is_media: is_media_int(is_media),
@@ -279,18 +287,17 @@ impl WsPool {
         };
         let state = self.get_slot_sync(slot);
         let max_age = if MOBILE_NETWORK.load(Ordering::Relaxed) {
-            Duration::from_secs(22)
+            Duration::from_secs(55)
         } else {
-            Duration::from_secs(45)
+            Duration::from_secs(90)
         };
         let res = state.try_pop_fresh_matching(max_age, expected_domain.as_deref());
         if res.is_some() {
             STATS.pool_hits.fetch_add(1, Ordering::Relaxed);
+            self.trigger_refill(slot, &state);
         } else {
             STATS.pool_misses.fetch_add(1, Ordering::Relaxed);
         }
-
-        self.trigger_refill(slot, &state);
 
         res
     }
@@ -350,7 +357,7 @@ impl WsPool {
     }
 
     pub fn trigger_refill(self: &Arc<Self>, slot: DcSlot, state: &Arc<SlotState>) {
-        if !crate::config::is_screen_on() {
+        if !crate::config::is_screen_on() || crate::cfproxy::is_uplink_temporarily_blocked() {
             return;
         }
         let target = self.target_size(slot);
@@ -591,6 +598,7 @@ impl WsPool {
                         active: true,
                     };
 
+                    let dial_t0 = Instant::now();
                     let res = tokio::select! {
                         _ = cancel_h.cancelled() => None,
                         r = cf_connect_domain_with_category(
@@ -603,14 +611,22 @@ impl WsPool {
                         ) => {
                             let (ws_opt, _ip, err_opt) = r;
                             if let Some(ws) = ws_opt {
-                                if per_dc {
-                                    crate::balancer::BALANCER
-                                        .write()
-                                        .ensure_active_domain_if_unset(
-                                            effective_dc,
-                                            is_media,
-                                            &domain_base,
-                                        );
+                                let rtt_ms = dial_t0.elapsed().as_millis().max(1) as u64;
+                                let cur_gen = crate::network_profile::current_generation();
+                                {
+                                    let mut bal = crate::balancer::BALANCER.write();
+                                    bal.record_probe_rtt(
+                                        cur_gen,
+                                        effective_dc,
+                                        is_media,
+                                        &domain_base,
+                                        rtt_ms,
+                                    );
+                                    bal.ensure_active_domain_if_unset(
+                                        effective_dc,
+                                        is_media,
+                                        &domain_base,
+                                    );
                                 }
                                 Some((ws, target_domain))
                             } else {
@@ -770,7 +786,7 @@ impl WsPool {
     /// Never alters generation of existing flows, never drops active bridges,
     /// and pre-warms 1–2 standby sockets for DC2 / demanded slots if dial budget allows.
     pub async fn prewarm(self: &Arc<Self>, _dc_opt_map: &HashMap<i32, String>) {
-        if !crate::config::is_screen_on() {
+        if !crate::config::is_screen_on() || crate::cfproxy::is_uplink_temporarily_blocked() {
             return;
         }
         let (enabled, has_user_worker, domains_empty, user_domain) = {
@@ -953,9 +969,12 @@ pub async fn bridge_ws(
         }
 
         let mut buf = vec![0u8; WS_BRIDGE_CHUNK_SIZE];
+        let mut split_scratch = Vec::with_capacity(4096);
+        let mut split_ranges: Vec<(bool, usize, usize)> = Vec::with_capacity(16);
+        let mut waiter_up = activity_up.waiter();
         loop {
             if !is_faketls && is_worker {
-                let read_res = activity_up.wait(conn_read.read(&mut buf), &cancel_up).await;
+                let read_res = waiter_up.wait(conn_read.read(&mut buf), &cancel_up).await;
                 let n = match read_res {
                     Ok(Ok(0)) => { clean_eof = true; break; },
                     Ok(Err(_)) | Err(_) => break,
@@ -973,7 +992,7 @@ pub async fn bridge_ws(
             }
 
             if is_faketls {
-                let read_res = activity_up.wait(crate::faketls::read_tls_app_data(&mut conn_read), &cancel_up).await;
+                let read_res = waiter_up.wait(crate::faketls::read_tls_app_data(&mut conn_read), &cancel_up).await;
                 let mut chunk_data = match read_res {
                     Ok(Ok(d)) if !d.is_empty() => d,
                     Ok(Ok(_)) => { clean_eof = true; break; },
@@ -991,15 +1010,21 @@ pub async fn bridge_ws(
                         break;
                     }
                 } else {
-                    let frames = splitter.process_in_place(&mut chunk_data, &mut clt_dec, &mut tg_enc);
-                    if !frames.is_empty()
-                        && !matches!(crate::bridge::bounded_io(ws_up.send_batch(&frames), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(())))
+                    splitter.process_in_place_into(
+                        &mut chunk_data,
+                        &mut clt_dec,
+                        &mut tg_enc,
+                        &mut split_scratch,
+                        &mut split_ranges,
+                    );
+                    if !split_ranges.is_empty()
+                        && !matches!(crate::bridge::bounded_io(ws_up.send_ranges(&chunk_data, &split_scratch, &split_ranges), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(())))
                     {
                         break;
                     }
                 }
             } else {
-                let read_res = activity_up.wait(conn_read.read(&mut buf), &cancel_up).await;
+                let read_res = waiter_up.wait(conn_read.read(&mut buf), &cancel_up).await;
                 let n = match read_res {
                     Ok(Ok(0)) => { clean_eof = true; break; },
                     Ok(Err(_)) | Err(_) => break,
@@ -1008,9 +1033,15 @@ pub async fn bridge_ws(
                 activity_up.touch();
                 STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
                 STATS.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-                let frames = splitter.process_in_place(&mut buf[..n], &mut clt_dec, &mut tg_enc);
-                if !frames.is_empty()
-                    && !matches!(crate::bridge::bounded_io(ws_up.send_batch(&frames), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(())))
+                splitter.process_in_place_into(
+                    &mut buf[..n],
+                    &mut clt_dec,
+                    &mut tg_enc,
+                    &mut split_scratch,
+                    &mut split_ranges,
+                );
+                if !split_ranges.is_empty()
+                    && !matches!(crate::bridge::bounded_io(ws_up.send_ranges(&buf[..n], &split_scratch, &split_ranges), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(())))
                 {
                     break;
                 }
@@ -1041,12 +1072,14 @@ pub async fn bridge_ws(
         let mut bytes_before_stall: u64 = 0;
         let base_domain = crate::balancer::normalize_domain(&down_dst);
         let cur_gen = crate::network_profile::current_generation();
+        let mut waiter_down = activity.waiter();
+        let mut data = Vec::with_capacity(64 * 1024);
         loop {
-            let recv_res = activity.wait(ws_down.recv(), &cancel_down).await;
-            let mut data = match recv_res {
-                Ok(Ok(d)) => d,
+            let recv_res = waiter_down.wait(ws_down.recv_into(&mut data), &cancel_down).await;
+            match recv_res {
+                Ok(Ok(())) => {}
                 _ => break,
-            };
+            }
             activity.touch();
             let n = data.len();
             bytes_before_stall = bytes_before_stall.saturating_add(n as u64);
@@ -1077,6 +1110,9 @@ pub async fn bridge_ws(
                 if crate::socks5::bounded_write(&mut conn_write, &data, &cancel_down, BRIDGE_WRITE_TIMEOUT).await.is_err() {
                     break;
                 }
+            }
+            if data.capacity() > 512 * 1024 {
+                data = Vec::with_capacity(64 * 1024);
             }
         }
         if first_rx {
@@ -1147,6 +1183,8 @@ async fn cfproxy_acquire_ws(
                 return Some((ws, domain, true));
             }
 
+            let uplink_lease = crate::cfproxy::try_acquire_uplink_dial()?;
+            let net_gen = crate::generation_guard::current_network();
             let target_dst = crate::config::canonical_worker_dst_for_slot(effective_dc, is_media);
             let session_id = format!("{:016x}", rand::random::<u64>());
             let path = format!(
@@ -1179,14 +1217,22 @@ async fn cfproxy_acquire_ws(
             };
             let (ws_opt, resolved_ip, err_opt) = dial_res;
             if let Some(ws) = ws_opt {
+                uplink_lease.finish_success();
                 if !resolved_ip.is_empty() {
                     ldebug!("MTProto Worker ok {} via {}", user_domain, resolved_ip);
                 } else {
                     ldebug!("MTProto Worker ok {}", user_domain);
                 }
                 clear_cfproxy_429_cooldown_scoped(&user_domain, ProtoScope::Mtproto);
+                let slot = DcSlot { dc, is_media: is_media_int(is_media) };
+                let state = pool.get_slot_sync(slot);
+                pool.trigger_refill(slot, &state);
                 return Some((Arc::new(ws), user_domain, true));
             }
+            let is_unreachable = err_opt
+                .as_ref()
+                .is_some_and(crate::ws::is_network_unreachable_error);
+            uplink_lease.finish_failure(net_gen, is_unreachable);
             if let Some(e) = err_opt {
                 if is_http_status_error(&e, 429) {
                     mark_cfproxy_429_cooldown_scoped(&user_domain, ProtoScope::Mtproto, &e);
@@ -1217,9 +1263,19 @@ async fn cfproxy_acquire_ws(
         return Some((ws, domain, false));
     }
 
-    // Tier 2b: Parallel Happy Eyeballs Anycast CDN race
-    let race_res = cfproxy_acquire_ws_race(dc, is_media, cancel_token).await;
-    if race_res.is_some() {
+    let uplink_lease = crate::cfproxy::try_acquire_uplink_dial()?;
+    let net_gen = crate::generation_guard::current_network();
+
+    // Tier 2b: Sticky-First Happy Eyeballs Anycast CDN race
+    let (race_res, any_unreachable) = cfproxy_acquire_raw_ws_race_with_status(
+        dc,
+        is_media,
+        ProtoScope::Mtproto,
+        cancel_token,
+    )
+    .await;
+    if let Some((ws, d)) = race_res {
+        uplink_lease.finish_success();
         // Replenish slot in background for next request
         let slot = DcSlot {
             dc,
@@ -1227,36 +1283,32 @@ async fn cfproxy_acquire_ws(
         };
         let state = pool.get_slot_sync(slot);
         pool.trigger_refill(slot, &state);
-        return race_res.map(|(ws, d)| (ws, d, false));
+        return Some((Arc::new(ws), d, false));
+    }
+    if !cancel_token.is_cancelled() {
+        uplink_lease.finish_failure(net_gen, any_unreachable);
     }
 
     // Direct web.telegram.org fallback is omitted: it is blocked by TSPU in Russia and causes 3.5s stalls.
     None
 }
 
-pub(crate) async fn cfproxy_acquire_ws_race(
-    dc: i32,
-    is_media: bool,
-    cancel_token: &CancellationToken,
-) -> Option<(Arc<RawWebSocket>, String)> {
-    cfproxy_acquire_raw_ws_race(dc, is_media, ProtoScope::Mtproto, cancel_token)
-        .await
-        .map(|(ws, dom)| (Arc::new(ws), dom))
-}
-
-pub(crate) async fn cfproxy_acquire_raw_ws_race(
+pub(crate) async fn cfproxy_acquire_raw_ws_race_with_status(
     dc: i32,
     is_media: bool,
     scope: ProtoScope,
     cancel_token: &CancellationToken,
-) -> Option<(RawWebSocket, String)> {
+) -> (Option<(RawWebSocket, String)>, bool) {
+    if crate::network_profile::is_network_offline() {
+        return (None, true);
+    }
     let expected = crate::generation_guard::snapshot();
     let (enabled, mut domains) = {
         let cfg = CFPROXY.read();
         (CFPROXY_ENABLED.load(Ordering::Relaxed), cfg.domains.clone())
     };
     if !enabled {
-        return None;
+        return (None, false);
     }
     if domains.is_empty() {
         domains = crate::cfproxy::default_cfproxy_domains();
@@ -1327,20 +1379,26 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
             dc,
             media_tag(is_media)
         );
-        return None;
+        return (None, false);
     }
 
     let m_tag = media_tag(is_media);
+    let has_sticky_winner = crate::cfproxy::get_cached_winner(&candidate_targets[0].0).is_some()
+        || crate::balancer::BALANCER
+            .read()
+            .get_active_domain_for_dc(effective_dc, is_media)
+            .is_some();
     ldebug!(
-        "[{}] Happy Eyeballs Race: {} targets for DC{}{}",
+        "[{}] Happy Eyeballs Race: {} targets for DC{}{} (sticky_first={})",
         scope,
         candidate_targets.len(),
         dc,
-        m_tag
+        m_tag,
+        has_sticky_winner
     );
 
     let (tx, mut rx) =
-        tokio::sync::mpsc::channel::<(RawWebSocket, String)>(candidate_targets.len());
+        tokio::sync::mpsc::channel::<(RawWebSocket, String, u64)>(candidate_targets.len());
     let stagger_step = if is_mobile {
         Duration::from_millis(160)
     } else {
@@ -1348,12 +1406,22 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
     };
 
     let child_cancel = cancel_token.child_token();
+    let fast_failover = Arc::new(tokio::sync::Notify::new());
+    let any_unreachable = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut handles = Vec::with_capacity(candidate_targets.len());
 
     for (i, (dom, path)) in candidate_targets.into_iter().enumerate() {
         let tx = tx.clone();
         let cancel = child_cancel.clone();
-        let delay = stagger_step * (i as u32);
+        let fast_failover_w = fast_failover.clone();
+        let any_unreachable_w = any_unreachable.clone();
+        let delay = if i == 0 {
+            Duration::ZERO
+        } else if has_sticky_winner {
+            Duration::from_millis(200) + stagger_step * ((i - 1) as u32)
+        } else {
+            stagger_step * (i as u32)
+        };
 
         handles.push(tokio::spawn(async move {
             tokio::select! {
@@ -1361,12 +1429,17 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
                 _ = cancel.cancelled() => {}
                 res = async {
                     if delay > Duration::ZERO {
-                        tokio::time::sleep(delay).await;
+                        tokio::select! {
+                            _ = cancel.cancelled() => return None,
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = fast_failover_w.notified() => {}
+                        }
                     }
                     if cancel.is_cancelled() {
                         return None;
                     }
                     let candidate_timeout = crate::config::adaptive_ws_connect_timeout().clamp(5.0, 8.0);
+                    let dial_t0 = Instant::now();
                     let (ws, resolved_ip, err) = cf_connect_domain_with_category(
                         &dom,
                         &path,
@@ -1377,6 +1450,7 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
                     ).await;
 
                     if let Some(w) = ws {
+                        let dial_rtt_ms = dial_t0.elapsed().as_millis().max(1) as u64;
                         if cancel.is_cancelled() {
                             ldebug!("[{}] race runner-up late 101 gracefully closing for {}", scope, dom);
                             let _ = w.close().await;
@@ -1387,9 +1461,14 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
                         } else {
                             ldebug!("[{}] race ok {}", scope, dom);
                         }
-                        Some((w, dom))
+                        Some((w, dom, dial_rtt_ms))
                     } else {
                         if let Some(ref e) = err {
+                            if crate::ws::is_network_unreachable_error(e) {
+                                any_unreachable_w.store(true, Ordering::Release);
+                                cancel.cancel();
+                                return None;
+                            }
                             let base = crate::balancer::normalize_domain(&dom);
                             let resolved_ip_opt = resolved_ip.parse::<std::net::IpAddr>().ok();
                             crate::node_independence::NODE_INDEPENDENCE_TRACKER
@@ -1418,14 +1497,15 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
                                 );
                             }
                         }
+                        fast_failover_w.notify_one();
                         None
                     }
                 } => {
-                    if let Some((w, dom)) = res {
+                    if let Some((w, dom, rtt_ms)) = res {
                         if cancel.is_cancelled() {
                             let _ = w.close().await;
                         } else {
-                            let _ = tx.send((w, dom)).await;
+                            let _ = tx.send((w, dom, rtt_ms)).await;
                         }
                     }
                 }
@@ -1444,7 +1524,7 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
         }
         msg = rx.recv() => {
             child_cancel.cancel();
-            if let Some((ws, winner_domain)) = msg {
+            if let Some((ws, winner_domain, dial_rtt_ms)) = msg {
                 if !crate::generation_guard::is_current(expected) {
                     let _ = ws.close().await;
                 } else {
@@ -1457,7 +1537,16 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
                                 .write()
                                 .record_node_handshake_success(&base_domain, ip, &colo);
                         }
-                        crate::balancer::BALANCER.write().update_domain_for_dc(
+                        let cur_gen = crate::network_profile::current_generation();
+                        let mut bal = crate::balancer::BALANCER.write();
+                        bal.record_probe_rtt(
+                            cur_gen,
+                            effective_dc,
+                            is_media,
+                            &base_domain,
+                            dial_rtt_ms,
+                        );
+                        bal.update_domain_for_dc(
                             effective_dc,
                             is_media,
                             &base_domain,
@@ -1485,7 +1574,7 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
     }
 
     // Drain and gracefully close any runner-up connections that arrived in rx
-    while let Ok((extra_ws, extra_dom)) = rx.try_recv() {
+    while let Ok((extra_ws, extra_dom, _)) = rx.try_recv() {
         ldebug!("[{}] closing runner-up connection to {}", scope, extra_dom);
         let _ = extra_ws.close().await;
     }
@@ -1494,9 +1583,10 @@ pub(crate) async fn cfproxy_acquire_raw_ws_race(
         if let Some((ws, _)) = winning_res {
             let _ = ws.close().await;
         }
-        return None;
+        return (None, false);
     }
-    winning_res
+    let was_unreachable = any_unreachable.load(Ordering::Acquire);
+    (winning_res, was_unreachable)
 }
 
 // ---------------------------------------------------------------------------
@@ -1607,6 +1697,17 @@ pub async fn handle_client(
     let label = peer;
 
     set_client_sock_opts(&conn);
+
+    if crate::cfproxy::is_uplink_temporarily_blocked() && !pool.has_any_ready() {
+        tokio::select! {
+            _ = cancel_token.cancelled() => return,
+            _ = crate::config::NETWORK_ONLINE_NOTIFY.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+        if crate::cfproxy::is_uplink_temporarily_blocked() && !pool.has_any_ready() {
+            return;
+        }
+    }
 
     let current_secret = PROXY_SECRET.read().clone();
     let raw_secret_bytes = hex::decode(&current_secret).unwrap_or_default();

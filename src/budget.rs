@@ -13,12 +13,13 @@
 
 use crate::config::MOBILE_NETWORK;
 use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::{watch, Mutex, Notify};
+use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 
 /// Category of dial / connection attempt.
@@ -107,13 +108,52 @@ impl BudgetState {
 
 pub struct DialBudgetInner {
     state: Mutex<BudgetState>,
-    notify: Notify,
+    user_notify: Notify,
+    recovery_notify: Notify,
+    bg_notify: Notify,
+    gen_notify: Notify,
     current_gen: AtomicU64,
     fixed_limits: Option<(usize, usize)>,
 }
 
+impl DialBudgetInner {
+    fn current_limits(&self) -> (usize, usize) {
+        if let Some(fixed) = self.fixed_limits {
+            return fixed;
+        }
+        let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
+        crate::config::adaptive_establishment_budget(is_mobile)
+    }
+
+    fn notify_next_waiter(&self, state: &BudgetState) -> Option<FlowCategory> {
+        let (max_est, max_bg) = self.current_limits();
+        let total = state.active_total();
+        if total >= max_est {
+            return None;
+        }
+        if state.waiting_user > 0 {
+            Some(FlowCategory::UserFlow)
+        } else if state.waiting_recovery > 0 {
+            Some(FlowCategory::Recovery)
+        } else if state.waiting_background > 0 && state.active_background < max_bg {
+            Some(FlowCategory::Background)
+        } else {
+            None
+        }
+    }
+
+    fn wake_category(&self, target: Option<FlowCategory>) {
+        match target {
+            Some(FlowCategory::UserFlow) => self.user_notify.notify_one(),
+            Some(FlowCategory::Recovery) => self.recovery_notify.notify_one(),
+            Some(FlowCategory::Background) => self.bg_notify.notify_one(),
+            None => {}
+        }
+    }
+}
+
 /// RAII Permit representing an acquired slot in the global dial budget.
-/// When dropped, releases the slot and notifies pending waiters.
+/// When dropped, releases the slot synchronously and wakes at most one highest-priority waiter.
 pub struct DialPermit {
     pub category: FlowCategory,
     pub generation: u64,
@@ -126,45 +166,37 @@ struct WaitingGuard {
     armed: bool,
 }
 impl WaitingGuard {
-    fn new(inner: Arc<DialBudgetInner>, category: FlowCategory) -> Self { Self { inner, category, armed: true } }
-    fn disarm(&mut self) { self.armed = false; }
-}
-fn spawn_budget_release<F>(fut: F)
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(fut);
-    } else {
-        crate::runtime().spawn(fut);
+    fn new(inner: Arc<DialBudgetInner>, category: FlowCategory) -> Self {
+        Self { inner, category, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for WaitingGuard {
     fn drop(&mut self) {
-        if !self.armed { return; }
-        let inner = self.inner.clone(); let category = self.category;
-        spawn_budget_release(async move {
-            let mut state = inner.state.lock().await;
-            match category {
+        if !self.armed {
+            return;
+        }
+        let next = {
+            let mut state = self.inner.state.lock();
+            match self.category {
                 FlowCategory::UserFlow => state.waiting_user = state.waiting_user.saturating_sub(1),
                 FlowCategory::Recovery => state.waiting_recovery = state.waiting_recovery.saturating_sub(1),
                 FlowCategory::Background => state.waiting_background = state.waiting_background.saturating_sub(1),
             }
-            inner.notify.notify_waiters();
-        });
+            self.inner.notify_next_waiter(&state)
+        };
+        self.inner.wake_category(next);
     }
 }
 
 impl Drop for DialPermit {
     fn drop(&mut self) {
-        let inner = self.inner.clone();
-        let cat = self.category;
-        // A permit can be dropped while an FFI-triggered shutdown is unwinding
-        // ownership. Prefer the current Tokio reactor if entered, otherwise use Mirrly's runtime.
-        spawn_budget_release(async move {
-            let mut state = inner.state.lock().await;
-            match cat {
+        let next = {
+            let mut state = self.inner.state.lock();
+            match self.category {
                 FlowCategory::UserFlow => {
                     state.active_user = state.active_user.saturating_sub(1);
                 }
@@ -175,8 +207,9 @@ impl Drop for DialPermit {
                     state.active_background = state.active_background.saturating_sub(1);
                 }
             }
-            inner.notify.notify_waiters();
-        });
+            self.inner.notify_next_waiter(&state)
+        };
+        self.inner.wake_category(next);
     }
 }
 
@@ -197,7 +230,10 @@ impl DialBudgetManager {
         Self {
             inner: Arc::new(DialBudgetInner {
                 state: Mutex::new(BudgetState::new()),
-                notify: Notify::new(),
+                user_notify: Notify::new(),
+                recovery_notify: Notify::new(),
+                bg_notify: Notify::new(),
+                gen_notify: Notify::new(),
                 current_gen: AtomicU64::new(1),
                 fixed_limits: None,
             }),
@@ -209,7 +245,10 @@ impl DialBudgetManager {
         Self {
             inner: Arc::new(DialBudgetInner {
                 state: Mutex::new(BudgetState::new()),
-                notify: Notify::new(),
+                user_notify: Notify::new(),
+                recovery_notify: Notify::new(),
+                bg_notify: Notify::new(),
+                gen_notify: Notify::new(),
                 current_gen: AtomicU64::new(1),
                 fixed_limits: Some((est, bg)),
             }),
@@ -218,11 +257,7 @@ impl DialBudgetManager {
 
     /// Returns current limits based on the network profile and adaptive ranges.
     pub fn current_limits(&self) -> (usize, usize) {
-        if let Some(fixed) = self.inner.fixed_limits {
-            return fixed;
-        }
-        let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
-        crate::config::adaptive_establishment_budget(is_mobile)
+        self.inner.current_limits()
     }
 
     /// Notifies the budget manager of a network generation change (e.g. Wi-Fi <-> Cellular handover).
@@ -236,7 +271,10 @@ impl DialBudgetManager {
         // reactor-independent: the atomic is the single generation source and
         // Notify::notify_waiters is safe to call synchronously from any thread.
         self.inner.current_gen.store(new_gen, Ordering::SeqCst);
-        self.inner.notify.notify_waiters();
+        self.inner.gen_notify.notify_waiters();
+        self.inner.user_notify.notify_waiters();
+        self.inner.recovery_notify.notify_waiters();
+        self.inner.bg_notify.notify_waiters();
         linfo!("DialBudget: generation changed to {}", new_gen);
     }
 
@@ -247,7 +285,7 @@ impl DialBudgetManager {
         loop {
             // Register the waiter before checking the atomic so a concurrent
             // notify cannot be lost between the check and await.
-            let notified = self.inner.notify.notified();
+            let notified = self.inner.gen_notify.notified();
             if self.inner.current_gen.load(Ordering::SeqCst) != expected_gen {
                 return;
             }
@@ -258,7 +296,7 @@ impl DialBudgetManager {
     /// Checks whether an establishment or probe slot can be admitted immediately without waiting.
     pub async fn has_free_budget_for(&self, category: FlowCategory) -> bool {
         let (max_est, max_bg) = self.current_limits();
-        let state = self.inner.state.lock().await;
+        let state = self.inner.state.lock();
         match category {
             FlowCategory::UserFlow => state.active_total() < max_est,
             FlowCategory::Recovery => {
@@ -274,21 +312,19 @@ impl DialBudgetManager {
     }
 
     /// Acquires an establishment or probe slot according to priority quotas and network limits.
-    ///
-    /// Rules:
-    /// 1. UserFlow has highest priority. If `waiting_user > 0`, Background is NEVER admitted.
-    /// 2. Recovery is admitted after UserFlow.
-    /// 3. Background is only admitted when no UserFlow/Recovery are waiting and background quota is free.
-    /// 4. Total concurrent establishment never exceeds `max_establishment` (2 on mobile, 4 on Wi-Fi).
     pub async fn acquire(
         &self,
         category: FlowCategory,
         cancel_token: Option<&CancellationToken>,
     ) -> Result<DialPermit, BudgetError> {
         let initial_gen = self.inner.current_gen.load(Ordering::Relaxed);
+        let notify_ref = match category {
+            FlowCategory::UserFlow => &self.inner.user_notify,
+            FlowCategory::Recovery => &self.inner.recovery_notify,
+            FlowCategory::Background => &self.inner.bg_notify,
+        };
 
         loop {
-            // Check cancellation first
             if let Some(token) = cancel_token {
                 if token.is_cancelled() {
                     return Err(BudgetError::Cancelled);
@@ -296,10 +332,11 @@ impl DialBudgetManager {
             }
 
             let (max_est, max_bg) = self.current_limits();
+            let notified = notify_ref.notified();
+            tokio::pin!(notified);
 
-            // Try fast acquire under lock
             {
-                let mut state = self.inner.state.lock().await;
+                let mut state = self.inner.state.lock();
 
                 if initial_gen != 0
                     && self.inner.current_gen.load(Ordering::SeqCst) != initial_gen
@@ -333,42 +370,36 @@ impl DialBudgetManager {
                     });
                 }
 
-                // Increment waiting counter
+                // Enable waiter strictly under the state lock so no drop notification can be lost.
+                notified.as_mut().enable();
                 match category {
                     FlowCategory::UserFlow => state.waiting_user += 1,
                     FlowCategory::Recovery => state.waiting_recovery += 1,
-                FlowCategory::Background => state.waiting_background += 1,
+                    FlowCategory::Background => state.waiting_background += 1,
                 }
             }
             let mut waiting_guard = WaitingGuard::new(self.inner.clone(), category);
-
-            // Await notification, cancellation, or generation change
-            let notified = self.inner.notify.notified();
 
             if let Some(token) = cancel_token {
                 tokio::select! {
                     _ = token.cancelled() => {
                         return Err(BudgetError::Cancelled);
                     }
-                    _ = notified => {
-                        // Woken up to recheck
-                    }
+                    _ = notified => {}
                 }
             } else {
                 notified.await;
             }
 
-            // Decrement waiting counter before retrying loop
-            {
+            let wake_next = {
                 waiting_guard.disarm();
-                let mut state = self.inner.state.lock().await;
+                let mut state = self.inner.state.lock();
                 match category {
                     FlowCategory::UserFlow => state.waiting_user = state.waiting_user.saturating_sub(1),
                     FlowCategory::Recovery => state.waiting_recovery = state.waiting_recovery.saturating_sub(1),
                     FlowCategory::Background => state.waiting_background = state.waiting_background.saturating_sub(1),
                 }
 
-                // Check generation change
                 let current_generation = self.inner.current_gen.load(Ordering::SeqCst);
                 if current_generation != initial_gen && initial_gen != 0 {
                     ldebug!(
@@ -377,17 +408,21 @@ impl DialBudgetManager {
                         current_generation,
                         category
                     );
-                    self.inner.notify.notify_waiters();
+                    let next = self.inner.notify_next_waiter(&state);
+                    drop(state);
+                    self.inner.wake_category(next);
                     return Err(BudgetError::GenerationMismatch);
                 }
-            }
+                None::<FlowCategory>
+            };
+            self.inner.wake_category(wake_next);
         }
     }
 
     /// Attempts non-blocking acquisition.
     pub async fn try_acquire(&self, category: FlowCategory) -> Option<DialPermit> {
         let (max_est, max_bg) = self.current_limits();
-        let mut state = self.inner.state.lock().await;
+        let mut state = self.inner.state.lock();
 
         let can_admit = match category {
             FlowCategory::UserFlow => state.active_total() < max_est,
@@ -419,7 +454,7 @@ impl DialBudgetManager {
     /// Captures a diagnostic snapshot of current budget state.
     pub async fn stats(&self) -> BudgetStats {
         let (max_est, max_bg) = self.current_limits();
-        let state = self.inner.state.lock().await;
+        let state = self.inner.state.lock();
         BudgetStats {
             generation: self.inner.current_gen.load(Ordering::SeqCst),
             is_mobile: MOBILE_NETWORK.load(Ordering::Relaxed),
@@ -437,14 +472,18 @@ impl DialBudgetManager {
 
     /// Resets all budget state (for tests or engine reset).
     pub async fn reset(&self) {
-        let mut state = self.inner.state.lock().await;
+        let mut state = self.inner.state.lock();
         state.active_user = 0;
         state.active_recovery = 0;
         state.active_background = 0;
         state.waiting_user = 0;
         state.waiting_recovery = 0;
         state.waiting_background = 0;
-        self.inner.notify.notify_waiters();
+        drop(state);
+        self.inner.gen_notify.notify_waiters();
+        self.inner.user_notify.notify_waiters();
+        self.inner.recovery_notify.notify_waiters();
+        self.inner.bg_notify.notify_waiters();
     }
 }
 

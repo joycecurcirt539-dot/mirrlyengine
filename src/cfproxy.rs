@@ -595,6 +595,10 @@ pub fn init_cfproxy_domains() {
 }
 
 pub fn start_cfproxy_refresh() {
+    if crate::network_profile::is_network_offline() {
+        ldebug!(" CF: сеть в офлайне, откладываю HTTPS-обновление списка доменов");
+        return;
+    }
     if !crate::ws::is_tls_enabled() {
         ldebug!(" CF: TLS выключен, пропускаю HTTPS-обновление списка доменов");
         return;
@@ -605,13 +609,37 @@ pub fn start_cfproxy_refresh() {
     }
     tokio::spawn(async move {
         for _ in 0..3 {
+            if crate::network_profile::is_network_offline() {
+                return;
+            }
             if try_refresh_cfproxy_domains().await {
                 return;
             }
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::select! {
+                _ = crate::config::NETWORK_ONLINE_NOTIFY.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+            }
         }
         ldebug!(" CF: обновить список доменов не удалось, остаюсь на кеше/встроенном списке");
     });
+}
+
+pub fn maybe_refresh_cfproxy_domains_on_online() {
+    if crate::network_profile::is_network_offline()
+        || !crate::ws::is_tls_enabled()
+        || !should_refresh_cfproxy_domains()
+    {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = try_refresh_cfproxy_domains().await;
+        });
+    } else {
+        crate::runtime().spawn(async move {
+            let _ = try_refresh_cfproxy_domains().await;
+        });
+    }
 }
 
 fn decode_chunked_body(data: &[u8]) -> Option<Vec<u8>> {
@@ -866,6 +894,152 @@ static DOH_CACHE: Lazy<
     parking_lot::RwLock<std::collections::HashMap<String, CfDohCacheEntry>>,
 > = Lazy::new(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
 
+static DNS_NEGATIVE_CACHE: Lazy<
+    parking_lot::Mutex<std::collections::HashMap<String, (Instant, u64)>>,
+> = Lazy::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+#[derive(Debug, Default)]
+struct GlobalUplinkBackoffState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+    half_open_in_flight: bool,
+    network_generation: u64,
+}
+
+static GLOBAL_UPLINK_BACKOFF: Lazy<parking_lot::Mutex<GlobalUplinkBackoffState>> =
+    Lazy::new(|| parking_lot::Mutex::new(GlobalUplinkBackoffState::default()));
+
+/// RAII lease returned by `try_acquire_uplink_dial()`.
+/// Ensures a half-open probe slot is released if the caller cancels or drops early.
+pub struct UplinkDialLease {
+    is_probe: bool,
+    completed: bool,
+}
+
+impl UplinkDialLease {
+    pub fn finish_success(mut self) {
+        self.completed = true;
+        record_uplink_success();
+    }
+
+    pub fn finish_failure(mut self, net_gen: u64, is_unreachable: bool) {
+        self.completed = true;
+        record_uplink_failure(net_gen, is_unreachable);
+    }
+}
+
+impl Drop for UplinkDialLease {
+    fn drop(&mut self) {
+        if self.is_probe && !self.completed {
+            let mut guard = GLOBAL_UPLINK_BACKOFF.lock();
+            guard.half_open_in_flight = false;
+        }
+    }
+}
+
+/// Checks offline state and global connectivity backoff before any DNS or socket dial.
+/// Returns `Some(lease)` if dialing is allowed (either normal online mode or the single
+/// half-open probe after backoff expiry), or `None` when suppressed.
+pub fn try_acquire_uplink_dial() -> Option<UplinkDialLease> {
+    if crate::network_profile::is_network_offline() {
+        return None;
+    }
+    let cur_net = crate::generation_guard::current_network();
+    let now = Instant::now();
+    let mut guard = GLOBAL_UPLINK_BACKOFF.lock();
+    if guard.network_generation != cur_net {
+        guard.consecutive_failures = 0;
+        guard.open_until = None;
+        guard.half_open_in_flight = false;
+        guard.network_generation = cur_net;
+    }
+    if let Some(until) = guard.open_until {
+        if now < until {
+            return None;
+        }
+        if guard.half_open_in_flight {
+            return None;
+        }
+        guard.half_open_in_flight = true;
+        return Some(UplinkDialLease {
+            is_probe: true,
+            completed: false,
+        });
+    }
+    Some(UplinkDialLease {
+        is_probe: false,
+        completed: false,
+    })
+}
+
+/// Returns true when the engine should fast-reject local accept/handshake requests
+/// without performing FakeTLS crypto, DNS, or optimistic SOCKS5 replies.
+pub fn is_uplink_temporarily_blocked() -> bool {
+    if crate::network_profile::is_network_offline() {
+        return true;
+    }
+    let cur_net = crate::generation_guard::current_network();
+    let now = Instant::now();
+    let guard = GLOBAL_UPLINK_BACKOFF.lock();
+    if guard.network_generation != cur_net {
+        return false;
+    }
+    match guard.open_until {
+        Some(until) => now < until || guard.half_open_in_flight,
+        None => false,
+    }
+}
+
+pub fn record_uplink_success() {
+    let cur_net = crate::generation_guard::current_network();
+    let mut guard = GLOBAL_UPLINK_BACKOFF.lock();
+    guard.consecutive_failures = 0;
+    guard.open_until = None;
+    guard.half_open_in_flight = false;
+    guard.network_generation = cur_net;
+}
+
+pub fn record_uplink_failure(net_gen: u64, is_unreachable: bool) {
+    let cur_net = crate::generation_guard::current_network();
+    if net_gen != 0 && cur_net != net_gen {
+        return;
+    }
+    let mut guard = GLOBAL_UPLINK_BACKOFF.lock();
+    if guard.network_generation != cur_net {
+        guard.consecutive_failures = 0;
+        guard.open_until = None;
+        guard.half_open_in_flight = false;
+        guard.network_generation = cur_net;
+    }
+    guard.half_open_in_flight = false;
+    guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+
+    let open_after = if is_unreachable { 1 } else { 4 };
+    if guard.consecutive_failures >= open_after {
+        let shift = (guard.consecutive_failures - open_after).min(4);
+        let base_secs = if is_unreachable { 2u64 } else { 1u64 };
+        let delay_secs = (base_secs << shift).min(15);
+        guard.open_until = Some(Instant::now() + Duration::from_secs(delay_secs));
+        ldebug!(
+            "Global uplink backoff open for {}s (failures={}, unreachable={}, net={})",
+            delay_secs,
+            guard.consecutive_failures,
+            is_unreachable,
+            cur_net
+        );
+    }
+}
+
+pub fn reset_global_uplink_backoff() {
+    let cur_net = crate::generation_guard::current_network();
+    let mut guard = GLOBAL_UPLINK_BACKOFF.lock();
+    guard.consecutive_failures = 0;
+    guard.open_until = None;
+    guard.half_open_in_flight = false;
+    guard.network_generation = cur_net;
+    DNS_NEGATIVE_CACHE.lock().clear();
+}
+
 #[derive(Clone, Debug)]
 pub struct CfWinnerCacheEntry {
     pub addr: SocketAddr,
@@ -918,6 +1092,7 @@ pub fn set_cached_winner(expected: crate::generation_guard::GenerationStamp, dom
 pub fn clear_doh_cache() {
     DOH_CACHE.write().clear();
     WINNER_CACHE.write().clear();
+    DNS_NEGATIVE_CACHE.lock().clear();
 }
 
 pub fn invalidate_doh_host(domain: &str) {
@@ -1023,6 +1198,49 @@ pub fn clear_all_recovery_cooldowns() {
     CFPROXY_RECOVERY_CIRCUIT.write().clear();
 }
 
+pub fn is_flowseal_domain(domain: &str) -> bool {
+    let base = crate::balancer::normalize_domain(domain);
+    if base.is_empty() {
+        return false;
+    }
+    FLOWSEAL_OPEN_BASES
+        .iter()
+        .any(|open_base| base == format!("{open_base}.co.uk"))
+}
+
+pub fn is_cf_or_flowseal_domain(domain: &str) -> bool {
+    let trimmed = domain.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if crate::config::is_cloudflare_domain(trimmed) || is_flowseal_domain(trimmed) {
+        return true;
+    }
+    crate::config::LAST_SOCKS5_WORKER
+        .read()
+        .eq_ignore_ascii_case(trimmed)
+}
+
+pub(crate) fn is_valid_public_dns_ip(ip: &IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !is_ula && !is_link_local
+        }
+    }
+}
+
 pub async fn resolve_dual_stack_ips(domain: &str) -> Vec<IpAddr> {
     let domain = domain.trim();
     if domain.is_empty() {
@@ -1032,6 +1250,10 @@ pub async fn resolve_dual_stack_ips(domain: &str) -> Vec<IpAddr> {
     // 1. Direct IP check
     if let Ok(ip) = domain.parse::<IpAddr>() {
         return crate::network_profile::filter_ip_family(vec![ip]);
+    }
+
+    if crate::network_profile::is_network_offline() {
+        return Vec::new();
     }
 
     // 2. Cache hit (0 ms)
@@ -1058,55 +1280,86 @@ async fn resolve_dual_stack_ips_uncached(
     domain: &str,
     expected: crate::generation_guard::GenerationStamp,
 ) -> Vec<IpAddr> {
+    if crate::network_profile::is_network_offline() {
+        return Vec::new();
+    }
+
+    let is_cf_eligible = is_cf_or_flowseal_domain(domain);
+
+    // Avoid piling blocking getaddrinfo() threads while DNS is actively failing on this network.
+    {
+        let now = Instant::now();
+        let mut neg = DNS_NEGATIVE_CACHE.lock();
+        if let Some(&(until, net_gen)) = neg.get(domain) {
+            if net_gen == expected.network && now < until {
+                return if is_cf_eligible && !crate::network_profile::is_network_offline() {
+                    default_cf_anycast_dual_stack()
+                } else {
+                    Vec::new()
+                };
+            }
+            neg.remove(domain);
+        }
+    }
+
     // 1. First, try fast system DNS lookup (network-bound, dual-stack via getaddrinfo)
     let host = format!("{}:{}", domain, crate::ws::default_ws_port());
     let mut addrs_list = Vec::new();
     if let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(&host)).await {
         for a in addrs {
-            if !addrs_list.contains(&a.ip()) {
-                addrs_list.push(a.ip());
+            let ip = a.ip();
+            let valid = if is_cf_eligible {
+                is_valid_public_dns_ip(&ip)
+            } else {
+                !ip.is_unspecified() && !ip.is_multicast()
+            };
+            if valid && !addrs_list.contains(&ip) {
+                addrs_list.push(ip);
             }
         }
     }
 
     if !addrs_list.is_empty() {
-        if crate::config::is_cloudflare_domain(domain)
-            || CFPROXY.read().user_domain.eq_ignore_ascii_case(domain)
-            || crate::config::LAST_SOCKS5_WORKER.read().eq_ignore_ascii_case(domain)
-        {
-            // Keep fallback lean when system DNS succeeded: append at most 1 IPv4 + 1 IPv6 Anycast backup
-            // instead of 12 extra fallback IPs that inflate Happy Eyeballs dialing on mobile.
+        DNS_NEGATIVE_CACHE.lock().remove(domain);
+        if is_cf_eligible {
+            // Append up to 2 clean Anycast IPv4s + 1 IPv6 backup so poisoned ISP answers
+            // or blackholed IPv6 routes never stall Happy Eyeballs races, then order IPv4 before IPv6.
             let anycast = default_cf_anycast_dual_stack();
-            let mut added_v4 = addrs_list.iter().any(|ip| ip.is_ipv4());
-            let mut added_v6 = addrs_list.iter().any(|ip| ip.is_ipv6());
-            let mut backup_v4_added = false;
-            let mut backup_v6_added = false;
+            let mut backup_v4_added = 0usize;
+            let mut backup_v6_added = addrs_list.iter().any(|ip| ip.is_ipv6());
             for ip in anycast {
                 if addrs_list.contains(&ip) {
                     continue;
                 }
-                if ip.is_ipv4() && (!added_v4 || !backup_v4_added) {
+                if ip.is_ipv4() && backup_v4_added < 2 {
                     addrs_list.push(ip);
-                    added_v4 = true;
-                    backup_v4_added = true;
-                } else if ip.is_ipv6() && (!added_v6 || !backup_v6_added) {
+                    backup_v4_added += 1;
+                } else if ip.is_ipv6() && !backup_v6_added {
                     addrs_list.push(ip);
-                    added_v6 = true;
                     backup_v6_added = true;
                 }
-                if backup_v4_added && backup_v6_added {
+                if backup_v4_added >= 2 && backup_v6_added {
                     break;
                 }
             }
+            let (v4, v6): (Vec<IpAddr>, Vec<IpAddr>) = addrs_list.into_iter().partition(|ip| ip.is_ipv4());
+            addrs_list = interleave_dual_stack_ips(v6, v4);
         }
         cache_resolved_ips_if_current(expected, domain, addrs_list.clone());
         return addrs_list;
     }
 
-    // 2. System DNS failed or timed out: fallback to clean Anycast dual-stack
-    let anycast = default_cf_anycast_dual_stack();
-    cache_resolved_ips_if_current(expected, domain, anycast.clone());
-    anycast
+    // 2. System DNS failed or timed out: record short negative cooldown and NEVER poison DOH_CACHE
+    // with static Anycast fallback IPs (which would turn offline into a 0ms dial loop).
+    if crate::generation_guard::is_current(expected) {
+        DNS_NEGATIVE_CACHE
+            .lock()
+            .insert(domain.to_string(), (Instant::now() + Duration::from_secs(5), expected.network));
+    }
+    if crate::network_profile::is_network_offline() || !is_cf_eligible {
+        return Vec::new();
+    }
+    default_cf_anycast_dual_stack()
 }
 
 // ---------------------------------------------------------------------------
@@ -1121,6 +1374,17 @@ pub async fn cf_connect_domain_with_category(
     category: crate::budget::FlowCategory,
     cancel_token: Option<&CancellationToken>,
 ) -> (Option<RawWebSocket>, String, Option<WsError>) {
+    if crate::network_profile::is_network_offline() {
+        return (
+            None,
+            String::new(),
+            Some(WsError::Io(std::io::Error::new(
+                std::io::ErrorKind::NetworkUnreachable,
+                "network offline",
+            ))),
+        );
+    }
+
     // One process-wide admission point prevents simultaneous local clients,
     // pool refills and endpoint races from multiplying dial attempts.
     let expected = crate::generation_guard::snapshot();
@@ -1160,7 +1424,7 @@ pub async fn cf_connect_domain_with_category(
         };
 
         let candidate_ips = resolve_dual_stack_ips(domain).await;
-        let is_anycast_fallback = if crate::config::is_cloudflare_domain(domain) {
+        let is_anycast_fallback = if is_cf_or_flowseal_domain(domain) {
             let anycast = default_cf_anycast_dual_stack();
             !candidate_ips.is_empty() && candidate_ips.iter().all(|ip| anycast.contains(ip))
         } else {
@@ -1242,8 +1506,10 @@ pub async fn cf_connect_domain_with_category(
                     || cancel_token.map(|c| c.is_cancelled()).unwrap_or(false);
                 let is_rate_limited =
                     is_http_status_error(&e, 429) || crate::ws::is_cooldown_error(&e);
+                let is_unreachable = crate::ws::is_network_unreachable_error(&e)
+                    || crate::network_profile::is_network_offline();
 
-                if allow_http_fallback && !is_canceled && !is_rate_limited {
+                if allow_http_fallback && !is_canceled && !is_rate_limited && !is_unreachable {
                     let http_addrs: Vec<SocketAddr> = addrs_to_dial
                         .iter()
                         .map(|a| SocketAddr::new(a.ip(), 80))
@@ -1767,6 +2033,42 @@ mod tests {
         assert!(crate::config::is_cloudflare_domain("cloudflare.com"));
         assert!(crate::config::is_cloudflare_domain("dns.cloudflare.com"));
         assert!(crate::config::is_cloudflare_domain("tunnel.trycloudflare.com"));
+
+        assert!(is_cf_or_flowseal_domain("sadnews.co.uk"));
+        assert!(is_cf_or_flowseal_domain("kws2.sadnews.co.uk"));
+        assert!(is_cf_or_flowseal_domain("kws4.pclead.co.uk"));
+        assert!(!is_cf_or_flowseal_domain("api.telegram.org"));
+        assert!(!is_cf_or_flowseal_domain("example.com"));
+    }
+
+    #[test]
+    fn test_bogon_dns_filter_rejects_poisoned_ips_and_keeps_cloudflare_ips() {
+        for bad in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "::",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(!is_valid_public_dns_ip(&ip), "should reject poisoned/bogon IP {bad}");
+        }
+
+        for good in [
+            "162.159.192.1",
+            "172.67.153.159",
+            "104.21.234.180",
+            "188.114.96.1",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = good.parse().unwrap();
+            assert!(is_valid_public_dns_ip(&ip), "should accept public IP {good}");
+        }
     }
 
     #[test]

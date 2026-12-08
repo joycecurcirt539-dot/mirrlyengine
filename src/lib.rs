@@ -233,7 +233,7 @@ pub(crate) fn runtime() -> &'static Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(worker_threads)
             .thread_name("mirrly-rt")
-            .event_interval(31)
+            .event_interval(61)
             .max_blocking_threads(32)
             .enable_all()
             .build()
@@ -567,6 +567,8 @@ pub extern "C" fn StopSocks5Proxy() -> c_int {
         crate::linfo!("StopSocks5Proxy: cancelling SOCKS5 tasks");
         abort_and_wait_listener_drop(state.handle, state.cancel_tasks, state.done_rx);
     }
+    socks5::clear_socks5_warm_pool();
+    socks5::clear_socks5_demand();
     0
 }
 
@@ -583,6 +585,7 @@ pub extern "C" fn EmergencyKillAllSockets() {
 pub(crate) fn reset_network_sockets_for_reason(reason: &str) {
     generation_guard::invalidate_profile();
     recovery::reset();
+    cfproxy::reset_global_uplink_backoff();
 
     crate::linfo!(
         "ResetNetworkSockets: last-level reset reason={} (preserving DoH cache, active worker, and 429 backoff)",
@@ -595,6 +598,7 @@ pub(crate) fn reset_network_sockets_for_reason(reason: &str) {
     cfproxy::clear_doh_cache();
 
     let screen_on = config::is_screen_on();
+    let online = !network_profile::is_network_offline();
     let has_socks_demand = socks5::has_recent_socks5_demand();
 
     {
@@ -609,7 +613,7 @@ pub(crate) fn reset_network_sockets_for_reason(reason: &str) {
             old_token.cancel();
             let pool = state.pool.clone();
             runtime().spawn(async move {
-                if screen_on {
+                if screen_on && online {
                     let map = DC_OPT.read().clone();
                     pool.reset_and_warmup(&map).await;
                 } else {
@@ -629,7 +633,7 @@ pub(crate) fn reset_network_sockets_for_reason(reason: &str) {
                 old
             };
             old_token.cancel();
-            if screen_on && has_socks_demand {
+            if screen_on && online && has_socks_demand {
                 let user_domain = CFPROXY.read().user_domain.clone();
                 socks5::trigger_warm_socks5_pool_prime(user_domain, state.cancel_tasks.clone());
             }
@@ -686,13 +690,14 @@ pub extern "C" fn SuspendNetworkSockets() {
             old_token.cancel();
         }
     }
+    socks5::clear_socks5_warm_pool();
 }
 
 /// Add missing idle MTProto sockets without rotating the session token or
 /// closing established bridges. Also primes SOCKS5 warm pool if SOCKS5 has recent traffic.
 #[no_mangle]
 pub extern "C" fn WarmupWsPool() {
-    if !config::is_screen_on() {
+    if !config::is_screen_on() || network_profile::is_network_offline() {
         return;
     }
     {
@@ -722,8 +727,11 @@ pub extern "C" fn OnScreenWakeup() {
     network_profile::ensure_screen_on();
     config::SCREEN_WAKE_NOTIFY.notify_waiters();
     config::POWER_STATE_NOTIFY.notify_waiters();
-    cfproxy::clear_all_recovery_cooldowns();
-    WarmupWsPool();
+    if !network_profile::is_network_offline() {
+        cfproxy::clear_all_recovery_cooldowns();
+        cfproxy::reset_global_uplink_backoff();
+        WarmupWsPool();
+    }
 }
 
 /// Updates host screen visibility and power-saver state (`0` = false, non-zero = true).
@@ -735,8 +743,11 @@ pub extern "C" fn SetScreenState(screen_on: c_int, power_save_mode: c_int) {
     let woke_up = network_profile::update_runtime_power(is_on, is_saver);
     if woke_up {
         config::SCREEN_WAKE_NOTIFY.notify_waiters();
-        cfproxy::clear_all_recovery_cooldowns();
-        WarmupWsPool();
+        if !network_profile::is_network_offline() {
+            cfproxy::clear_all_recovery_cooldowns();
+            cfproxy::reset_global_uplink_backoff();
+            WarmupWsPool();
+        }
     }
 }
 
@@ -1741,6 +1752,22 @@ mod jni_bridge {
     }
 
     #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeStopSocks5(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        StopSocks5Proxy();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeStopMtproto(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        StopMtprotoProxy();
+    }
+
+    #[no_mangle]
     pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSoftReconnect(
         _env: JNIEnv,
         _class: JClass,
@@ -1810,6 +1837,8 @@ mod jni_bridge {
             is_cellular != 0,
         );
         if is_connected {
+            cfproxy::reset_global_uplink_backoff();
+            cfproxy::maybe_refresh_cfproxy_domains_on_online();
             if should_warmup && config::is_screen_on() {
                 WarmupWsPool();
             }

@@ -62,14 +62,34 @@ fn ephemeral_ports_and_restart_and_conflict_work_cross_platform() {
     assert_eq!(parsed["socks5_port"], s5_port);
     assert_eq!(parsed["mtproto_port"], mtp_port);
 
-    // 4. Stop and immediately restart on the exact same ports without AddrInUse race.
+    // 4. Stop one listener independently (must keep the other running and zero stopped warm targets),
+    //    then immediately restart on the exact same ports without AddrInUse race.
     assert_eq!(StopSocks5Proxy(), 0);
     assert_eq!(GetSocks5ListenPort(), 0);
+    let raw_after_s5_stop = GetStatsJson();
+    let stats_after_s5_stop: serde_json::Value =
+        serde_json::from_str(&unsafe { CStr::from_ptr(raw_after_s5_stop) }.to_string_lossy())
+            .expect("valid stats JSON");
+    unsafe { FreeString(raw_after_s5_stop) };
+    assert_eq!(stats_after_s5_stop["socks5_running"], false);
+    assert_eq!(stats_after_s5_stop["socks5_warm_target"], 0);
+    assert_eq!(stats_after_s5_stop["mtproto_running"], true);
+    assert_eq!(GetMtprotoListenPort(), mtp_port);
+
     assert_eq!(unsafe { StartSocks5Proxy(host.as_ptr(), s5_port, 0) }, 0);
     assert_eq!(GetSocks5ListenPort(), s5_port);
 
     assert_eq!(StopMtprotoProxy(), 0);
     assert_eq!(GetMtprotoListenPort(), 0);
+    let raw_after_mtp_stop = GetStatsJson();
+    let stats_after_mtp_stop: serde_json::Value =
+        serde_json::from_str(&unsafe { CStr::from_ptr(raw_after_mtp_stop) }.to_string_lossy())
+            .expect("valid stats JSON");
+    unsafe { FreeString(raw_after_mtp_stop) };
+    assert_eq!(stats_after_mtp_stop["mtproto_running"], false);
+    assert_eq!(stats_after_mtp_stop["socks5_running"], true);
+    assert_eq!(GetSocks5ListenPort(), s5_port);
+
     assert_eq!(
         unsafe { StartProxy(host.as_ptr(), mtp_port, empty.as_ptr(), secret.as_ptr(), 0) },
         0

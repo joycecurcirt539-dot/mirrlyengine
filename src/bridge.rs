@@ -117,6 +117,25 @@ impl BridgeActivity {
         }
     }
 
+    /// Creates a reusable session-scoped waiter that keeps one pinned `Sleep` timer
+    /// across all reads/writes instead of inserting/removing a timer-wheel node per packet.
+    pub fn waiter(&self) -> BridgeWaiter<'_> {
+        let is_half_closed = self.inner.half_closed.load(Ordering::Acquire);
+        let last_ms = self.inner.last_data_ms.load(Ordering::Relaxed);
+        let timeout_dur = if is_half_closed {
+            Duration::from_secs(300)
+        } else {
+            crate::config::profile_aware_absolute_idle_timeout()
+        };
+        let deadline = self.inner.anchor + Duration::from_millis(last_ms) + timeout_dur;
+        BridgeWaiter {
+            activity: self,
+            sleep: Box::pin(tokio::time::sleep_until(deadline)),
+            armed_deadline: deadline,
+            armed_half_closed: is_half_closed,
+        }
+    }
+
     pub async fn wait<F: Future>(
         &self,
         future: F,
@@ -236,6 +255,83 @@ impl BridgeActivity {
 
                     if let Some(err_kind) = outcome {
                         return Err(err_kind.into());
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct BridgeWaiter<'a> {
+    activity: &'a BridgeActivity,
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+    armed_deadline: tokio::time::Instant,
+    armed_half_closed: bool,
+}
+
+impl<'a> BridgeWaiter<'a> {
+    pub async fn wait<F: Future>(
+        &mut self,
+        future: F,
+        cancel: &CancellationToken,
+    ) -> std::io::Result<F::Output> {
+        if self.activity.inner.polled_checker.is_some() {
+            return self.activity.wait(future, cancel).await;
+        }
+        tokio::pin!(future);
+        loop {
+            if cancel.is_cancelled() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            if let Some(ref closed_tok) = self.activity.inner.closed_token {
+                if closed_tok.is_cancelled() {
+                    return Err(std::io::ErrorKind::ConnectionReset.into());
+                }
+            }
+
+            let is_half_closed = self.activity.inner.half_closed.load(Ordering::Acquire);
+            if is_half_closed != self.armed_half_closed
+                || tokio::time::Instant::now() >= self.armed_deadline
+            {
+                let last_ms = self.activity.inner.last_data_ms.load(Ordering::Relaxed);
+                let timeout_dur = if is_half_closed {
+                    Duration::from_secs(300)
+                } else {
+                    crate::config::profile_aware_absolute_idle_timeout()
+                };
+                let deadline =
+                    self.activity.inner.anchor + Duration::from_millis(last_ms) + timeout_dur;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                self.armed_half_closed = is_half_closed;
+                self.armed_deadline = deadline;
+                self.sleep.as_mut().reset(deadline);
+            }
+
+            let notified = self.activity.inner.state_notify.notified();
+            if !is_half_closed && self.activity.inner.half_closed.load(Ordering::Acquire) {
+                continue;
+            }
+
+            match &self.activity.inner.closed_token {
+                Some(closed_tok) => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(std::io::ErrorKind::Interrupted.into()),
+                        _ = closed_tok.cancelled() => return Err(std::io::ErrorKind::ConnectionReset.into()),
+                        result = &mut future => return Ok(result),
+                        _ = notified => continue,
+                        _ = &mut self.sleep => {}
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(std::io::ErrorKind::Interrupted.into()),
+                        result = &mut future => return Ok(result),
+                        _ = notified => continue,
+                        _ = &mut self.sleep => {}
                     }
                 }
             }

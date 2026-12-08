@@ -92,10 +92,10 @@ impl<T: Ord + Copy> AdaptiveRange<T> {
     }
 }
 
-pub const ESTABLISHMENT_BUDGET_MOBILE_RANGE: AdaptiveRange<usize> = AdaptiveRange::new(4, 16);
-pub const ESTABLISHMENT_BUDGET_WIFI_RANGE: AdaptiveRange<usize> = AdaptiveRange::new(6, 24);
-pub const BACKGROUND_BUDGET_MOBILE_RANGE: AdaptiveRange<usize> = AdaptiveRange::new(4, 10);
-pub const BACKGROUND_BUDGET_WIFI_RANGE: AdaptiveRange<usize> = AdaptiveRange::new(6, 16);
+pub const ESTABLISHMENT_BUDGET_MOBILE_RANGE: AdaptiveRange<usize> = AdaptiveRange::new(2, 8);
+pub const ESTABLISHMENT_BUDGET_WIFI_RANGE: AdaptiveRange<usize> = AdaptiveRange::new(4, 12);
+pub const BACKGROUND_BUDGET_MOBILE_RANGE: AdaptiveRange<usize> = AdaptiveRange::new(1, 3);
+pub const BACKGROUND_BUDGET_WIFI_RANGE: AdaptiveRange<usize> = AdaptiveRange::new(2, 6);
 
 pub const DIAL_TIMEOUT_WIFI_RANGE_MS: AdaptiveRange<u64> = AdaptiveRange::new(1500, 5000);
 pub const DIAL_TIMEOUT_MOBILE_RANGE_MS: AdaptiveRange<u64> = AdaptiveRange::new(2500, 9000);
@@ -117,30 +117,30 @@ pub fn adaptive_establishment_budget(is_mobile: bool) -> (usize, usize) {
 
     if is_mobile {
         let est = if power_save || is_congested {
-            4
+            2
         } else if rtt > 0 && rtt < 100 && down_kbps > 20_000 {
-            if down_kbps > 50_000 && rtt < 60 { 16 } else { 12 }
+            if down_kbps > 50_000 && rtt < 60 { 8 } else { 6 }
         } else if rtt > 0 && rtt < 250 && down_kbps > 5_000 {
-            10
+            5
         } else {
-            // Cold start default on mobile LTE: allow rapid parallel multi-DC stream pre-warming
-            8
+            // Cold start default on mobile LTE: enough parallelism for multi-DC without TLS storm
+            4
         };
-        let bg = if power_save || is_congested { 3 } else if est >= 8 { 6 } else { 4 };
+        let bg = if power_save || is_congested { 1 } else { 2 };
         (ESTABLISHMENT_BUDGET_MOBILE_RANGE.clamp(est), BACKGROUND_BUDGET_MOBILE_RANGE.clamp(bg))
     } else {
         let est = if power_save || is_congested {
-            6
+            4
         } else if (rtt > 0 && rtt < 40 && down_kbps > 50_000) || down_kbps > 100_000 {
-            20
-        } else if (rtt > 0 && rtt < 80 && down_kbps > 25_000) || down_kbps > 40_000 {
-            16
-        } else if rtt > 0 && rtt < 150 {
             12
-        } else {
+        } else if (rtt > 0 && rtt < 80 && down_kbps > 25_000) || down_kbps > 40_000 {
             10
+        } else if rtt > 0 && rtt < 150 {
+            8
+        } else {
+            6
         };
-        let bg = if power_save || is_congested { 4 } else if est >= 12 { 8 } else if est >= 8 { 6 } else { 4 };
+        let bg = if power_save || is_congested { 2 } else if est >= 10 { 4 } else { 3 };
         (ESTABLISHMENT_BUDGET_WIFI_RANGE.clamp(est), BACKGROUND_BUDGET_WIFI_RANGE.clamp(bg))
     }
 }
@@ -175,19 +175,19 @@ pub fn adaptive_parallel_socket_limit() -> usize {
     let jitter = profile.transport_sli.jitter_ms;
     if profile.is_constrained() {
         if profile.power_save_mode || profile.congested || rtt > 500 || jitter > 250 {
-            4
+            2
         } else if rtt > 0 && rtt < 100 {
-            8
+            4
         } else {
-            6
+            3
         }
     } else {
-        if profile.congested {
-            6
+        if profile.congested || profile.power_save_mode {
+            4
         } else if rtt > 0 && rtt < 50 {
-            12
-        } else {
             8
+        } else {
+            6
         }
     }
 }
@@ -210,7 +210,7 @@ pub fn adaptive_ws_connect_timeout() -> f64 {
 
 pub const BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(45);
 pub const WS_HEARTBEAT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
-pub const WS_POOL_HOUSEKEEP_INTERVAL: Duration = Duration::from_secs(10);
+pub const WS_POOL_HOUSEKEEP_INTERVAL: Duration = Duration::from_secs(30);
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 // Control writes tolerate the same network stalls as payload writes.
 pub const WS_CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
@@ -298,6 +298,8 @@ pub static SCREEN_WAKE_NOTIFY: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync
 /// Notifies live WebSocket bridges whenever `screen_on` or `power_save_mode` changes
 /// (both wake and sleep transitions) so kernel TCP keepalive and heartbeat schedules adapt immediately.
 pub static POWER_STATE_NOTIFY: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
+/// Notifies offline waiters when host network transitions back to online.
+pub static NETWORK_ONLINE_NOTIFY: Lazy<tokio::sync::Notify> = Lazy::new(tokio::sync::Notify::new);
 
 #[inline]
 pub fn is_screen_on() -> bool {
@@ -309,8 +311,8 @@ pub fn is_power_save_mode() -> bool {
     POWER_SAVE_MODE.load(Ordering::Relaxed)
 }
 
-/// Throttling of concurrent dial attempts (disabled by default, managed via Advanced Settings).
-pub static DIAL_THROTTLING_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Throttling of concurrent dial attempts (enabled by default to prevent mobile TLS storms).
+pub static DIAL_THROTTLING_ENABLED: AtomicBool = AtomicBool::new(true);
 
 pub fn is_dial_throttling_enabled() -> bool {
     DIAL_THROTTLING_ENABLED.load(Ordering::Relaxed)

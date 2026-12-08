@@ -17,36 +17,12 @@ pub struct TransportProbeResult {
     pub failure: String,
 }
 
-fn is_cf_or_flowseal_host(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    if crate::config::is_cloudflare_domain(&lower) {
-        return true;
-    }
-    let user_domain = crate::config::CFPROXY.read().user_domain.trim().to_ascii_lowercase();
-    if !user_domain.is_empty() && lower == user_domain {
-        return true;
-    }
-    let last_worker = crate::config::LAST_SOCKS5_WORKER
-        .read()
-        .trim()
-        .to_ascii_lowercase();
-    if !last_worker.is_empty() && lower == last_worker {
-        return true;
-    }
-    crate::cfproxy::FLOWSEAL_OPEN_BASES
-        .iter()
-        .any(|base| lower == format!("{base}.co.uk") || lower.ends_with(&format!(".{base}.co.uk")))
-}
-
 async fn resolve_probe_addrs(host: &str, port: u16) -> Vec<SocketAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return vec![SocketAddr::new(ip, port)];
     }
 
-    let ips = if is_cf_or_flowseal_host(host) {
+    let ips = if crate::cfproxy::is_cf_or_flowseal_domain(host) {
         crate::cfproxy::resolve_dual_stack_ips(host).await
     } else {
         let mut resolved: Vec<IpAddr> = match tokio::net::lookup_host((host, port)).await {
@@ -125,16 +101,21 @@ async fn send_http_probe<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut buf = [0u8; MAX_PROBE_HTTP_BYTES];
     let mut total = 0usize;
+    let read_deadline = Instant::now() + Duration::from_millis(2500);
     while total < buf.len() {
-        match stream.read(&mut buf[total..]).await {
-            Ok(0) => break,
-            Ok(n) => {
+        let rem = read_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(rem, stream.read(&mut buf[total..])).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
                 total += n;
                 if buf[..total].windows(2).any(|w| w == b"\r\n") || buf[..total].contains(&b'\n') {
                     break;
                 }
             }
-            Err(_) => break,
+            Ok(Err(_)) | Err(_) => break,
         }
     }
     parse_http_status_code(&buf[..total])
@@ -180,8 +161,56 @@ pub async fn ping_tcp_host(host: &str, port: u16, timeout_ms: u64) -> (bool, i64
     (false, -1, last_err)
 }
 
+async fn probe_worker_single_addr(
+    addr: SocketAddr,
+    clean_host: String,
+    port: u16,
+    use_tls: bool,
+    tcp_budget: Duration,
+) -> Option<u16> {
+    let Ok(tcp) = crate::ws::connect_outbound_tcp(&addr, tcp_budget).await else {
+        return None;
+    };
+
+    if use_tls {
+        let tls_cfg = crate::ws::get_tls_config_for_fingerprint(
+            crate::recovery::effective_tls_fingerprint(),
+        );
+        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+        let split_stream = crate::ws::TlsClientHelloSplitStream::new_with_options(
+            tcp,
+            crate::ws::should_split_tls_sni(&clean_host),
+            Duration::ZERO,
+            crate::ws::is_tls_record_padding_enabled(),
+        );
+        match tokio::time::timeout(
+            Duration::from_millis(3000),
+            connector.connect(crate::ws::server_name(&clean_host), split_stream),
+        )
+        .await
+        {
+            Ok(Ok(tls)) => send_http_probe(tls, &clean_host).await,
+            _ => {
+                if crate::config::is_ws_http_fallback_enabled() && port == 443 {
+                    let fb_addr = SocketAddr::new(addr.ip(), 80);
+                    if let Ok(fb_tcp) =
+                        crate::ws::connect_outbound_tcp(&fb_addr, Duration::from_millis(2000)).await
+                    {
+                        return send_http_probe(fb_tcp, &clean_host).await;
+                    }
+                }
+                None
+            }
+        }
+    } else {
+        send_http_probe(tcp, &clean_host).await
+    }
+}
+
 /// Probes a Cloudflare Worker / WS endpoint over HTTP or HTTPS depending on active TLS mode.
 ///
+/// Races resolved/Anycast candidate addresses concurrently (RFC 8305 staggered Happy Eyeballs)
+/// so poisoned ISP DNS IPs or blackholed IPv6 routes never stall the probe budget.
 /// Returns status `"ONLINE"`, `"RATE_LIMITED_429"`, or `"ERROR_UNREACHABLE"` plus RTT in ms.
 pub async fn ping_worker_endpoint(domain: &str, timeout_ms: u64) -> (String, Option<i64>) {
     let use_tls = crate::ws::is_tls_enabled();
@@ -190,65 +219,90 @@ pub async fn ping_worker_endpoint(domain: &str, timeout_ms: u64) -> (String, Opt
         return ("ERROR_UNREACHABLE".to_string(), None);
     };
 
-    let addrs = resolve_probe_addrs(&clean_host, port).await;
+    let addrs: Vec<SocketAddr> = resolve_probe_addrs(&clean_host, port)
+        .await
+        .into_iter()
+        .take(6)
+        .collect();
     if addrs.is_empty() {
         return ("ERROR_UNREACHABLE".to_string(), None);
     }
 
     let total_budget = Duration::from_millis(timeout_ms.clamp(400, 15_000));
     let t0 = Instant::now();
-    let probe_res = tokio::time::timeout(total_budget, async {
-        for addr in addrs.into_iter().take(4) {
-            let Ok(tcp) = crate::ws::connect_outbound_tcp(&addr, Duration::from_millis(2500)).await
-            else {
-                continue;
-            };
+    let deadline = tokio::time::sleep(total_budget);
+    tokio::pin!(deadline);
+    let mut stagger = tokio::time::interval(Duration::from_millis(180));
+    stagger.tick().await;
 
-            let status = if use_tls {
-                let tls_cfg = crate::ws::get_tls_config_for_fingerprint(
-                    crate::recovery::effective_tls_fingerprint(),
-                );
-                let connector = tokio_rustls::TlsConnector::from(tls_cfg);
-                let split_stream = crate::ws::TlsClientHelloSplitStream::new_with_options(
-                    tcp,
-                    crate::ws::should_split_tls_sni(&clean_host),
-                    Duration::ZERO,
-                    crate::ws::is_tls_record_padding_enabled(),
-                );
-                let Ok(tls) = connector.connect(crate::ws::server_name(&clean_host), split_stream).await
-                else {
-                    if crate::config::is_ws_http_fallback_enabled() && port == 443 {
-                        let fb_addr = SocketAddr::new(addr.ip(), 80);
-                        if let Ok(fb_tcp) = crate::ws::connect_outbound_tcp(
-                            &fb_addr,
-                            Duration::from_millis(2000),
-                        )
-                        .await
-                        {
-                            if let Some(code) = send_http_probe(fb_tcp, &clean_host).await {
-                                return Some(code);
+    let mut join_set: tokio::task::JoinSet<Option<u16>> = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+    let first_addr = addrs[next_idx];
+    next_idx += 1;
+    join_set.spawn(probe_worker_single_addr(
+        first_addr,
+        clean_host.clone(),
+        port,
+        use_tls,
+        total_budget.min(Duration::from_millis(2800)),
+    ));
+
+    let mut winner_code: Option<u16> = None;
+    loop {
+        if join_set.is_empty() && next_idx >= addrs.len() {
+            break;
+        }
+        tokio::select! {
+            _ = &mut deadline => {
+                break;
+            }
+            _ = stagger.tick(), if next_idx < addrs.len() && join_set.len() < 3 => {
+                let addr = addrs[next_idx];
+                next_idx += 1;
+                let rem = total_budget.saturating_sub(t0.elapsed()).min(Duration::from_millis(2800));
+                if !rem.is_zero() {
+                    join_set.spawn(probe_worker_single_addr(
+                        addr,
+                        clean_host.clone(),
+                        port,
+                        use_tls,
+                        rem,
+                    ));
+                }
+            }
+            res = join_set.join_next(), if !join_set.is_empty() => {
+                match res {
+                    Some(Ok(Some(code @ (200 | 101 | 429 | 1015 | 1027)))) => {
+                        winner_code = Some(code);
+                        break;
+                    }
+                    Some(_) => {
+                        if next_idx < addrs.len() {
+                            let addr = addrs[next_idx];
+                            next_idx += 1;
+                            let rem = total_budget.saturating_sub(t0.elapsed()).min(Duration::from_millis(2800));
+                            if !rem.is_zero() {
+                                join_set.spawn(probe_worker_single_addr(
+                                    addr,
+                                    clean_host.clone(),
+                                    port,
+                                    use_tls,
+                                    rem,
+                                ));
                             }
                         }
                     }
-                    continue;
-                };
-                send_http_probe(tls, &clean_host).await
-            } else {
-                send_http_probe(tcp, &clean_host).await
-            };
-
-            if let Some(code) = status {
-                return Some(code);
+                    None => break,
+                }
             }
         }
-        None
-    })
-    .await;
+    }
+    join_set.abort_all();
 
     let rtt = t0.elapsed().as_millis().max(1) as i64;
-    match probe_res {
-        Ok(Some(200 | 101)) => ("ONLINE".to_string(), Some(rtt)),
-        Ok(Some(429 | 1015 | 1027)) => ("RATE_LIMITED_429".to_string(), Some(rtt)),
+    match winner_code {
+        Some(200 | 101) => ("ONLINE".to_string(), Some(rtt)),
+        Some(429 | 1015 | 1027) => ("RATE_LIMITED_429".to_string(), Some(rtt)),
         _ => ("ERROR_UNREACHABLE".to_string(), None),
     }
 }
@@ -367,9 +421,9 @@ pub async fn probe_transport_health(
         }
 
         let ips = crate::cfproxy::resolve_dual_stack_ips(&user_domain).await;
-        if let Some(ip) = ips.first() {
-            let port = crate::ws::default_ws_port();
-            let addrs = vec![SocketAddr::new(*ip, port)];
+        let port = crate::ws::default_ws_port();
+        let addrs: Vec<SocketAddr> = ips.into_iter().take(6).map(|ip| SocketAddr::new(ip, port)).collect();
+        if !addrs.is_empty() {
             let path = if mode == 2 { "/tcp-v2" } else { "/apiws" };
             let t0 = Instant::now();
             match crate::ws::ws_connect_happy_eyeballs(
@@ -402,7 +456,7 @@ pub async fn probe_transport_health(
                         default_stage,
                         classify_ws_probe_failure(&err),
                     );
-                    res.ip = ip.to_string();
+                    res.ip = addrs[0].ip().to_string();
                     return res;
                 }
             }
@@ -411,48 +465,75 @@ pub async fn probe_transport_health(
         return failed_probe(user_domain, default_stage, "CONNECT_TIMEOUT");
     }
 
-    let mut candidates: Vec<String> = Vec::new();
+    let scope = if mode == 1 {
+        crate::cfproxy::ProtoScope::Socks5
+    } else {
+        crate::cfproxy::ProtoScope::Mtproto
+    };
+    let mut raw_candidates: Vec<String> = Vec::new();
     let trimmed_ov = crate::balancer::normalize_domain(domain_override);
     if !trimmed_ov.is_empty() {
-        candidates.push(trimmed_ov);
+        raw_candidates.push(trimmed_ov);
     }
     if let Some(fastest) = crate::balancer::BALANCER
         .read()
         .get_fastest_domain_for_dc(2, false)
     {
-        if !candidates.contains(&fastest) {
-            candidates.push(fastest);
+        if !raw_candidates.contains(&fastest) {
+            raw_candidates.push(fastest);
         }
     }
     {
         let cfg_domains = crate::config::CFPROXY.read().domains.clone();
-        for raw in cfg_domains.into_iter().take(6) {
+        for raw in cfg_domains.into_iter().take(12) {
             let dec = crate::cfproxy::decode_cf_domain(&raw);
             let norm = crate::balancer::normalize_domain(&dec);
-            if !norm.is_empty() && !candidates.contains(&norm) {
-                candidates.push(norm);
+            if !norm.is_empty() && !raw_candidates.contains(&norm) {
+                raw_candidates.push(norm);
             }
-            if candidates.len() >= 3 {
+            if raw_candidates.len() >= 6 {
                 break;
             }
         }
     }
-    for &open_base in crate::cfproxy::FLOWSEAL_OPEN_BASES.iter().take(3) {
+    for &open_base in crate::cfproxy::FLOWSEAL_OPEN_BASES.iter().take(6) {
         let dom = format!("{open_base}.co.uk");
-        if !candidates.contains(&dom) {
-            candidates.push(dom);
+        if !raw_candidates.contains(&dom) {
+            raw_candidates.push(dom);
         }
-        if candidates.len() >= 3 {
+        if raw_candidates.len() >= 6 {
             break;
         }
     }
 
+    let eligible: Vec<String> = raw_candidates
+        .iter()
+        .filter(|d| crate::cfproxy::cfproxy_429_cooldown_remaining_scoped(d, scope) == Duration::ZERO)
+        .cloned()
+        .collect();
+    let candidates = if eligible.is_empty() {
+        raw_candidates
+    } else {
+        eligible
+    };
+
     let port = crate::ws::default_ws_port();
-    let per_domain_timeout = Duration::from_millis((to_ms / 2).clamp(600, 1800));
+    let total_budget = Duration::from_millis(timeout_ms.clamp(600, 10_000));
+    let deadline = Instant::now() + total_budget;
     let mut last_failure = "HOST_UNREACHABLE";
     let mut last_domain = candidates.first().cloned().unwrap_or_default();
+    let total_cands = candidates.len().min(6);
 
-    for base in candidates.into_iter().take(3) {
+    for (idx, base) in candidates.into_iter().take(6).enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(250) {
+            break;
+        }
+        let rem_cands = total_cands.saturating_sub(idx).max(1) as u32;
+        let per_domain_timeout = (remaining / rem_cands)
+            .clamp(Duration::from_millis(900), Duration::from_millis(2200))
+            .min(remaining);
+
         let target_host = format!("kws2.{base}");
         last_domain = base.clone();
         let candidate_ips = crate::cfproxy::resolve_dual_stack_ips(&target_host).await;
@@ -462,7 +543,7 @@ pub async fn probe_transport_health(
         }
         let addrs: Vec<SocketAddr> = candidate_ips
             .into_iter()
-            .take(4)
+            .take(6)
             .map(|ip| SocketAddr::new(ip, port))
             .collect();
         let t0 = Instant::now();
@@ -472,6 +553,12 @@ pub async fn probe_transport_health(
             Ok((ws, winner)) => {
                 let rtt = t0.elapsed().as_millis().max(1) as i64;
                 let colo = ws.colo().to_string();
+                let cur_gen = crate::network_profile::current_generation();
+                {
+                    let mut bal = crate::balancer::BALANCER.write();
+                    bal.record_probe_rtt(cur_gen, 2, false, &base, rtt as u64);
+                    bal.ensure_active_domain_if_unset(2, false, &base);
+                }
                 tokio::spawn(async move {
                     let _ = ws.close().await;
                 });

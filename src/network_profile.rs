@@ -2,8 +2,16 @@ use crate::config::{MOBILE_NETWORK, POWER_SAVE_MODE, SCREEN_ON, SCREEN_WAKE_NOTI
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::net::IpAddr;
+
+/// Lock-free mirror of `NetworkProfile::is_offline()` for zero-overhead hot-path checks.
+pub static NETWORK_OFFLINE: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn is_network_offline() -> bool {
+    NETWORK_OFFLINE.load(Ordering::Acquire)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -85,6 +93,11 @@ impl Default for NetworkProfile {
 }
 
 impl NetworkProfile {
+    #[inline]
+    pub fn is_offline(&self) -> bool {
+        self.suspended || !self.validated || self.transport.eq_ignore_ascii_case("NONE")
+    }
+
     pub fn is_constrained(&self) -> bool {
         self.cellular || self.metered
     }
@@ -162,6 +175,7 @@ pub fn apply_profile(profile: NetworkProfile) -> NetworkProfile {
             previous_generation,
             previous_screen_on,
             previous_power_save,
+            was_offline,
             changed,
             policy_changed,
         ) = {
@@ -169,6 +183,7 @@ pub fn apply_profile(profile: NetworkProfile) -> NetworkProfile {
             let previous_generation = guard.generation;
             let previous_screen_on = guard.screen_on;
             let previous_power_save = guard.power_save_mode;
+            let was_offline = guard.is_offline();
             let changed = *guard != effective;
             let policy_changed = effective.invalidates_background_results(&guard);
             if changed {
@@ -178,15 +193,22 @@ pub fn apply_profile(profile: NetworkProfile) -> NetworkProfile {
                 previous_generation,
                 previous_screen_on,
                 previous_power_save,
+                was_offline,
                 changed,
                 policy_changed,
             )
         };
 
+        let now_offline = effective.is_offline();
+        NETWORK_OFFLINE.store(now_offline, Ordering::Release);
+
         if changed {
             MOBILE_NETWORK.store(effective.cellular || effective.metered, Ordering::Relaxed);
             SCREEN_ON.store(effective.screen_on, Ordering::Relaxed);
             POWER_SAVE_MODE.store(effective.power_save_mode, Ordering::Relaxed);
+            if was_offline && !now_offline {
+                crate::config::NETWORK_ONLINE_NOTIFY.notify_waiters();
+            }
             if !previous_screen_on && effective.screen_on {
                 SCREEN_WAKE_NOTIFY.notify_waiters();
             }

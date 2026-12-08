@@ -556,6 +556,34 @@ pub fn is_cooldown_error(err: &WsError) -> bool {
     }
 }
 
+pub fn is_network_unreachable_error(err: &WsError) -> bool {
+    match err {
+        WsError::Io(e) => {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::PermissionDenied
+            ) {
+                return true;
+            }
+            #[cfg(unix)]
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENETUNREACH) | Some(libc::EHOSTUNREACH) | Some(libc::ENETDOWN)
+            ) {
+                return true;
+            }
+            #[cfg(windows)]
+            if matches!(e.raw_os_error(), Some(10050) | Some(10051) | Some(10065)) {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 impl From<std::io::Error> for WsError {
     fn from(e: std::io::Error) -> Self {
         WsError::Io(e)
@@ -1049,9 +1077,14 @@ impl AsyncWrite for WsStream {
 // RawWebSocket
 // ---------------------------------------------------------------------------
 
+struct WriterState {
+    half: tokio::io::WriteHalf<WsStream>,
+    scratch: Vec<u8>,
+}
+
 pub struct RawWebSocket {
     reader: tokio::sync::Mutex<BufReader<tokio::io::ReadHalf<WsStream>>>,
-    writer: tokio::sync::Mutex<tokio::io::WriteHalf<WsStream>>,
+    writer: tokio::sync::Mutex<WriterState>,
     #[cfg(unix)]
     raw_sock: std::os::fd::RawFd,
     #[cfg(windows)]
@@ -1061,19 +1094,15 @@ pub struct RawWebSocket {
     buffered_payload: tokio::sync::Mutex<Option<Vec<u8>>>,
     pub early_data_sent: bool,
     pub flow_controlled: bool,
-    heartbeat: parking_lot::Mutex<HeartbeatState>,
+    last_frame_activity_ms: AtomicU64,
+    last_send_activity_ms: AtomicU64,
+    awaiting_pong_active: AtomicBool,
+    awaiting_pong: parking_lot::Mutex<Option<(u64, Instant)>>,
     heartbeat_nonce: AtomicU64,
     recovery_scope: String,
     pub peer_ip: parking_lot::RwLock<Option<std::net::IpAddr>>,
     pub colo: String,
     pub asn: String,
-}
-
-#[derive(Debug)]
-struct HeartbeatState {
-    last_frame_activity: Instant,
-    last_send_activity: Instant,
-    awaiting_pong: Option<(u64, Instant)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1108,11 +1137,11 @@ impl HeartbeatPolicy {
                 pong_deadline: Duration::from_secs(20),
             },
             (false, true, true) => Self {
-                idle_before_ping: Duration::from_secs(25),
-                pong_deadline: Duration::from_secs(25),
+                idle_before_ping: Duration::from_secs(45),
+                pong_deadline: Duration::from_secs(20),
             },
             (false, true, false) => Self {
-                idle_before_ping: Duration::from_secs(45),
+                idle_before_ping: Duration::from_secs(60),
                 pong_deadline: Duration::from_secs(20),
             },
         }
@@ -1120,6 +1149,11 @@ impl HeartbeatPolicy {
 }
 
 static HEARTBEAT_EPOCH: Lazy<Instant> = Lazy::new(Instant::now);
+
+#[inline]
+fn heartbeat_now_ms() -> u64 {
+    HEARTBEAT_EPOCH.elapsed().as_millis() as u64
+}
 
 impl RawWebSocket {
     #[inline]
@@ -1170,32 +1204,30 @@ impl RawWebSocket {
     }
 
     fn record_frame_activity(&self) {
-        let mut state = self.heartbeat.lock();
-        state.last_frame_activity = Instant::now();
+        self.last_frame_activity_ms
+            .store(heartbeat_now_ms(), Ordering::Relaxed);
         // Any received data/control frame proves the return path is alive.
-        state.awaiting_pong = None;
+        if self.awaiting_pong_active.swap(false, Ordering::AcqRel) {
+            *self.awaiting_pong.lock() = None;
+        }
     }
 
     fn record_pong(&self, _payload: &[u8]) {
-        let mut state = self.heartbeat.lock();
-        state.last_frame_activity = Instant::now();
-        // RFC 6455 Section 5.5.3:
-        // Any received Pong frame confirms the bidirectional path is alive.
-        // Intermediaries and CDNs (e.g. Cloudflare) often return empty pongs (len == 0).
-        state.awaiting_pong = None;
+        self.record_frame_activity();
     }
 
     pub fn record_send_activity(&self) {
-        let mut state = self.heartbeat.lock();
-        state.last_send_activity = Instant::now();
+        self.last_send_activity_ms
+            .store(heartbeat_now_ms(), Ordering::Relaxed);
     }
 
     pub fn heartbeat_is_waiting_for_pong(&self) -> bool {
-        self.heartbeat.lock().awaiting_pong.is_some()
+        self.awaiting_pong_active.load(Ordering::Acquire)
     }
 
     pub fn heartbeat_idle_for(&self) -> Duration {
-        self.heartbeat.lock().last_frame_activity.elapsed()
+        let last_ms = self.last_frame_activity_ms.load(Ordering::Relaxed);
+        Duration::from_millis(heartbeat_now_ms().saturating_sub(last_ms))
     }
 
     /// Runs the sole heartbeat policy for this physical WebSocket connection.
@@ -1224,12 +1256,19 @@ impl RawWebSocket {
 
             let policy = policy_override.unwrap_or_else(HeartbeatPolicy::effective);
             let now = Instant::now();
+            let now_epoch_ms = heartbeat_now_ms();
+            let last_rx_ms = self.last_frame_activity_ms.load(Ordering::Relaxed);
+            let elapsed_rx = Duration::from_millis(now_epoch_ms.saturating_sub(last_rx_ms));
+
             let (action, next_wait) = {
-                let state = self.heartbeat.lock();
-                match state.awaiting_pong {
+                let pending = if self.awaiting_pong_active.load(Ordering::Acquire) {
+                    *self.awaiting_pong.lock()
+                } else {
+                    None
+                };
+                match pending {
                     Some((_, sent_at)) => {
                         let elapsed_sent = now.saturating_duration_since(sent_at);
-                        let elapsed_rx = now.saturating_duration_since(state.last_frame_activity);
                         if elapsed_sent >= policy.pong_deadline
                             && elapsed_rx >= policy.pong_deadline
                         {
@@ -1241,7 +1280,6 @@ impl RawWebSocket {
                         }
                     }
                     None => {
-                        let elapsed_rx = now.saturating_duration_since(state.last_frame_activity);
                         if elapsed_rx >= policy.idle_before_ping {
                             (1, Duration::ZERO)
                         } else {
@@ -1278,10 +1316,9 @@ impl RawWebSocket {
                     .max(Duration::from_millis(1))
             } else if jitter {
                 let base_ms = next_wait.as_millis().max(100) as u64;
-                if !crate::config::is_screen_on() && base_ms >= 5_000 {
-                    // Align sleeping heartbeats onto a shared 5-second monotonic grid so all
-                    // idle WebSockets coalesce into a single cellular radio tail window.
-                    let now_epoch_ms = HEARTBEAT_EPOCH.elapsed().as_millis() as u64;
+                if base_ms >= 5_000 {
+                    // Align heartbeats onto a shared 5-second monotonic grid (both screen-on
+                    // and screen-off) so idle WebSockets coalesce into one radio tail window.
                     let target_epoch_ms = now_epoch_ms.saturating_add(base_ms);
                     let aligned_epoch_ms = target_epoch_ms.div_ceil(5_000) * 5_000;
                     Duration::from_millis(aligned_epoch_ms.saturating_sub(now_epoch_ms).max(100))
@@ -1326,9 +1363,13 @@ impl RawWebSocket {
         #[cfg(any(unix, windows))]
         let raw_sock = extract_raw_sock(&stream);
         let (read_half, write_half) = tokio::io::split(WsStream::Plain(stream));
+        let now_ms = heartbeat_now_ms();
         Self {
-            reader: tokio::sync::Mutex::new(BufReader::with_capacity(128 * 1024, read_half)),
-            writer: tokio::sync::Mutex::new(write_half),
+            reader: tokio::sync::Mutex::new(BufReader::with_capacity(32 * 1024, read_half)),
+            writer: tokio::sync::Mutex::new(WriterState {
+                half: write_half,
+                scratch: Vec::with_capacity(4096),
+            }),
             #[cfg(any(unix, windows))]
             raw_sock,
             closed: AtomicBool::new(false),
@@ -1336,11 +1377,10 @@ impl RawWebSocket {
             buffered_payload: tokio::sync::Mutex::new(None),
             early_data_sent: false,
             flow_controlled: false,
-            heartbeat: parking_lot::Mutex::new(HeartbeatState {
-                last_frame_activity: Instant::now(),
-                last_send_activity: Instant::now(),
-                awaiting_pong: None,
-            }),
+            last_frame_activity_ms: AtomicU64::new(now_ms),
+            last_send_activity_ms: AtomicU64::new(now_ms),
+            awaiting_pong_active: AtomicBool::new(false),
+            awaiting_pong: parking_lot::Mutex::new(None),
             heartbeat_nonce: AtomicU64::new(0),
             recovery_scope: "heartbeat-test".to_string(),
             peer_ip: parking_lot::RwLock::new(None),
@@ -1379,38 +1419,46 @@ impl RawWebSocket {
             return Err(WsError::Other("WebSocket closed".to_string()));
         }
         self.record_send_activity();
+        let mut writer = self.writer.lock().await;
         if data.len() <= MAX_FRAME_PAYLOAD as usize {
-            let frame = build_frame(OP_BINARY, data, true);
-            self.write_frame(&frame, WS_WRITE_TIMEOUT).await?;
-            Ok(())
+            writer.scratch.clear();
+            append_frame_ext(&mut writer.scratch, OP_BINARY, data, true, true);
+            let WriterState { half, scratch } = &mut *writer;
+            let res = self.write_buf_locked(half, scratch, WS_WRITE_TIMEOUT).await;
+            if scratch.capacity() > 256 * 1024 {
+                *scratch = Vec::with_capacity(64 * 1024);
+            }
+            res
         } else {
             // RFC 6455 Fragmented message if payload exceeds max frame limit
             let max_frame = MAX_FRAME_PAYLOAD as usize;
             let total_chunks = data.len().div_ceil(max_frame);
-            let mut writer = self.writer.lock().await;
-            let mut frame = Vec::new();
-            for (i, chunk) in data.chunks(max_frame).enumerate() {
-                let opcode = if i == 0 { OP_BINARY } else { OP_CONTINUATION };
-                let fin = i == total_chunks - 1;
-                frame.clear();
-                append_frame_ext(&mut frame, opcode, chunk, true, fin);
-                match tokio::time::timeout(WS_WRITE_TIMEOUT, writer.write_all(&frame)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        self.mark_closed();
-                        return Err(WsError::Io(e));
-                    }
-                    Err(_) => {
-                        self.mark_closed();
-                        return Err(WsError::Timeout);
-                    }
+            let WriterState { half, scratch } = &mut *writer;
+            let write_fut = async {
+                for (i, chunk) in data.chunks(max_frame).enumerate() {
+                    let opcode = if i == 0 { OP_BINARY } else { OP_CONTINUATION };
+                    let fin = i == total_chunks - 1;
+                    scratch.clear();
+                    append_frame_ext(scratch, opcode, chunk, true, fin);
+                    half.write_all(scratch).await?;
                 }
+                half.flush().await
+            };
+            let res = match tokio::time::timeout(WS_WRITE_TIMEOUT, write_fut).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => {
+                    self.mark_closed();
+                    Err(WsError::Io(e))
+                }
+                Err(_) => {
+                    self.mark_closed();
+                    Err(WsError::Timeout)
+                }
+            };
+            if scratch.capacity() > 256 * 1024 {
+                *scratch = Vec::with_capacity(64 * 1024);
             }
-            if let Err(e) = writer.flush().await {
-                self.mark_closed();
-                return Err(WsError::Io(e));
-            }
-            Ok(())
+            res
         }
     }
 
@@ -1424,69 +1472,143 @@ impl RawWebSocket {
         self.record_send_activity();
 
         let total_payload: usize = parts.iter().map(|p| p.len()).sum();
+        let mut writer = self.writer.lock().await;
+        let WriterState { half, scratch } = &mut *writer;
         if total_payload <= 256 * 1024 {
-            let mut batch_buf = Vec::with_capacity(total_payload + parts.len() * 14);
+            scratch.clear();
             let max_frame = MAX_FRAME_PAYLOAD as usize;
             for part in parts {
                 if part.len() <= max_frame {
-                    append_frame_ext(&mut batch_buf, OP_BINARY, part, true, true);
+                    append_frame_ext(scratch, OP_BINARY, part, true, true);
                 } else {
                     let total_chunks = part.len().div_ceil(max_frame);
                     for (i, chunk) in part.chunks(max_frame).enumerate() {
                         let opcode = if i == 0 { OP_BINARY } else { OP_CONTINUATION };
                         let fin = i == total_chunks - 1;
-                        append_frame_ext(&mut batch_buf, opcode, chunk, true, fin);
+                        append_frame_ext(scratch, opcode, chunk, true, fin);
                     }
                 }
             }
-            let mut writer = self.writer.lock().await;
-            return self.write_frame_locked(&mut writer, &batch_buf, WS_WRITE_TIMEOUT).await;
+            let res = self.write_buf_locked(half, scratch, WS_WRITE_TIMEOUT).await;
+            if scratch.capacity() > 256 * 1024 {
+                *scratch = Vec::with_capacity(64 * 1024);
+            }
+            return res;
         }
 
-        let mut writer = self.writer.lock().await;
         let max_frame = MAX_FRAME_PAYLOAD as usize;
-        let mut frame = Vec::new();
-        for part in parts {
-            if part.len() <= max_frame {
-                frame.clear();
-                append_frame_ext(&mut frame, OP_BINARY, part, true, true);
-                match tokio::time::timeout(WS_WRITE_TIMEOUT, writer.write_all(&frame)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        self.mark_closed();
-                        return Err(WsError::Io(e));
-                    }
-                    Err(_) => {
-                        self.mark_closed();
-                        return Err(WsError::Timeout);
-                    }
-                }
-            } else {
-                let total_chunks = part.len().div_ceil(max_frame);
-                for (i, chunk) in part.chunks(max_frame).enumerate() {
-                    let opcode = if i == 0 { OP_BINARY } else { OP_CONTINUATION };
-                    let fin = i == total_chunks - 1;
-                    frame.clear();
-                    append_frame_ext(&mut frame, opcode, chunk, true, fin);
-                    match tokio::time::timeout(WS_WRITE_TIMEOUT, writer.write_all(&frame)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            self.mark_closed();
-                            return Err(WsError::Io(e));
-                        }
-                        Err(_) => {
-                            self.mark_closed();
-                            return Err(WsError::Timeout);
-                        }
+        let write_fut = async {
+            for part in parts {
+                if part.len() <= max_frame {
+                    scratch.clear();
+                    append_frame_ext(scratch, OP_BINARY, part, true, true);
+                    half.write_all(scratch).await?;
+                } else {
+                    let total_chunks = part.len().div_ceil(max_frame);
+                    for (i, chunk) in part.chunks(max_frame).enumerate() {
+                        let opcode = if i == 0 { OP_BINARY } else { OP_CONTINUATION };
+                        let fin = i == total_chunks - 1;
+                        scratch.clear();
+                        append_frame_ext(scratch, opcode, chunk, true, fin);
+                        half.write_all(scratch).await?;
                     }
                 }
             }
+            half.flush().await
+        };
+        let res = match tokio::time::timeout(WS_WRITE_TIMEOUT, write_fut).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.mark_closed();
+                Err(WsError::Io(e))
+            }
+            Err(_) => {
+                self.mark_closed();
+                Err(WsError::Timeout)
+            }
+        };
+        if scratch.capacity() > 256 * 1024 {
+            *scratch = Vec::with_capacity(64 * 1024);
         }
-        if let Err(e) = writer.flush().await {
-            self.mark_closed();
-            return Err(WsError::Io(e));
+        res
+    }
+
+    /// Zero-allocation batch send from `chunk` and `scratch_buf` indexed by `(from_chunk, start, end)`.
+    pub async fn send_ranges(
+        &self,
+        chunk: &[u8],
+        scratch_buf: &[u8],
+        ranges: &[(bool, usize, usize)],
+    ) -> Result<(), WsError> {
+        if self.is_closed() {
+            return Err(WsError::Other("WebSocket closed".to_string()));
         }
-        Ok(())
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        self.record_send_activity();
+
+        let total_payload: usize = ranges.iter().map(|&(_, s, e)| e - s).sum();
+        let mut writer = self.writer.lock().await;
+        let WriterState { half, scratch } = &mut *writer;
+        let max_frame = MAX_FRAME_PAYLOAD as usize;
+        if total_payload <= 256 * 1024 {
+            scratch.clear();
+            for &(from_chunk, s, e) in ranges {
+                let part = if from_chunk { &chunk[s..e] } else { &scratch_buf[s..e] };
+                if part.len() <= max_frame {
+                    append_frame_ext(scratch, OP_BINARY, part, true, true);
+                } else {
+                    let total_chunks = part.len().div_ceil(max_frame);
+                    for (i, sub) in part.chunks(max_frame).enumerate() {
+                        let opcode = if i == 0 { OP_BINARY } else { OP_CONTINUATION };
+                        let fin = i == total_chunks - 1;
+                        append_frame_ext(scratch, opcode, sub, true, fin);
+                    }
+                }
+            }
+            let res = self.write_buf_locked(half, scratch, WS_WRITE_TIMEOUT).await;
+            if scratch.capacity() > 256 * 1024 {
+                *scratch = Vec::with_capacity(64 * 1024);
+            }
+            return res;
+        }
+
+        let write_fut = async {
+            for &(from_chunk, s, e) in ranges {
+                let part = if from_chunk { &chunk[s..e] } else { &scratch_buf[s..e] };
+                if part.len() <= max_frame {
+                    scratch.clear();
+                    append_frame_ext(scratch, OP_BINARY, part, true, true);
+                    half.write_all(scratch).await?;
+                } else {
+                    let total_chunks = part.len().div_ceil(max_frame);
+                    for (i, sub) in part.chunks(max_frame).enumerate() {
+                        let opcode = if i == 0 { OP_BINARY } else { OP_CONTINUATION };
+                        let fin = i == total_chunks - 1;
+                        scratch.clear();
+                        append_frame_ext(scratch, opcode, sub, true, fin);
+                        half.write_all(scratch).await?;
+                    }
+                }
+            }
+            half.flush().await
+        };
+        let res = match tokio::time::timeout(WS_WRITE_TIMEOUT, write_fut).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.mark_closed();
+                Err(WsError::Io(e))
+            }
+            Err(_) => {
+                self.mark_closed();
+                Err(WsError::Timeout)
+            }
+        };
+        if scratch.capacity() > 256 * 1024 {
+            *scratch = Vec::with_capacity(64 * 1024);
+        }
+        res
     }
 
     async fn send_heartbeat_ping(&self) -> Result<(), WsError> {
@@ -1504,62 +1626,60 @@ impl RawWebSocket {
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1);
         {
-            let mut state = self.heartbeat.lock();
-            if state.awaiting_pong.is_some() {
+            let mut state = self.awaiting_pong.lock();
+            if state.is_some() {
                 return Ok(());
             }
-            state.awaiting_pong = Some((nonce, Instant::now()));
+            *state = Some((nonce, Instant::now()));
+            self.awaiting_pong_active.store(true, Ordering::Release);
         }
-        let frame = build_frame(OP_PING, &nonce.to_be_bytes(), true);
-        if let Err(error) = self.write_frame_locked(&mut writer, &frame, WS_CONTROL_TIMEOUT).await {
-            self.heartbeat.lock().awaiting_pong = None;
+        writer.scratch.clear();
+        append_frame_ext(&mut writer.scratch, OP_PING, &nonce.to_be_bytes(), true, true);
+        let WriterState { half, scratch } = &mut *writer;
+        if let Err(error) = self.write_buf_locked(half, scratch, WS_CONTROL_TIMEOUT).await {
+            let mut state = self.awaiting_pong.lock();
+            *state = None;
+            self.awaiting_pong_active.store(false, Ordering::Release);
             return Err(error);
         }
-        let mut state = self.heartbeat.lock();
-        if state.awaiting_pong.map(|pending| pending.0) == Some(nonce) {
-            state.awaiting_pong = Some((nonce, Instant::now()));
+        let mut state = self.awaiting_pong.lock();
+        if state.map(|pending| pending.0) == Some(nonce) {
+            *state = Some((nonce, Instant::now()));
         }
         Ok(())
     }
 
-    async fn write_frame(&self, frame: &[u8], timeout: Duration) -> Result<(), WsError> {
-        let mut writer = self.writer.lock().await;
-        self.write_frame_locked(&mut writer, frame, timeout).await
-    }
-
-    async fn write_frame_locked(
+    async fn write_buf_locked(
         &self,
-        writer: &mut tokio::io::WriteHalf<WsStream>,
-        frame: &[u8],
+        half: &mut tokio::io::WriteHalf<WsStream>,
+        buf: &[u8],
         timeout: Duration,
     ) -> Result<(), WsError> {
-        match tokio::time::timeout(timeout, writer.write_all(frame)).await {
-            Ok(Ok(())) => {}
+        let io_fut = async {
+            half.write_all(buf).await?;
+            half.flush().await
+        };
+        match tokio::time::timeout(timeout, io_fut).await {
+            Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 self.mark_closed();
-                return Err(WsError::Io(e));
+                Err(WsError::Io(e))
             }
             Err(_) => {
                 self.mark_closed();
-                return Err(WsError::Timeout);
+                Err(WsError::Timeout)
             }
         }
-        match tokio::time::timeout(timeout, writer.flush()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                self.mark_closed();
-                return Err(WsError::Io(e));
-            }
-            Err(_) => {
-                self.mark_closed();
-                return Err(WsError::Timeout);
-            }
-        }
-        Ok(())
     }
 
     pub async fn recv(&self) -> Result<Vec<u8>, WsError> {
-        self.recv_inner(None).await
+        let mut out = Vec::new();
+        self.recv_inner_into(None, &mut out).await?;
+        Ok(out)
+    }
+
+    pub async fn recv_into(&self, out: &mut Vec<u8>) -> Result<(), WsError> {
+        self.recv_inner_into(None, out).await
     }
 
     pub async fn close(&self) {
@@ -1568,19 +1688,29 @@ impl RawWebSocket {
             return;
         }
         self.closed_token.cancel();
-        let frame = build_frame(OP_CLOSE, &[], true);
-        let _ = self.write_frame(&frame, WS_CONTROL_TIMEOUT).await;
+        let mut writer = self.writer.lock().await;
+        writer.scratch.clear();
+        append_frame_ext(&mut writer.scratch, OP_CLOSE, &[], true, true);
+        let WriterState { half, scratch } = &mut *writer;
+        let _ = self.write_buf_locked(half, scratch, WS_CONTROL_TIMEOUT).await;
     }
 
     pub async fn recv_with_timeout(&self, dur: Duration) -> Result<Vec<u8>, WsError> {
         let deadline = tokio::time::Instant::now() + dur;
-        self.recv_inner(Some(deadline)).await
+        let mut out = Vec::new();
+        self.recv_inner_into(Some(deadline), &mut out).await?;
+        Ok(out)
     }
 
-    async fn recv_inner(&self, deadline: Option<tokio::time::Instant>) -> Result<Vec<u8>, WsError> {
+    async fn recv_inner_into(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WsError> {
         if let Some(buf) = self.buffered_payload.lock().await.take() {
             self.record_frame_activity();
-            return Ok(buf);
+            *out = buf;
+            return Ok(());
         }
         let mut assembling_buf: Option<Vec<u8>> = None;
         loop {
@@ -1590,53 +1720,59 @@ impl RawWebSocket {
                     "EOF",
                 )));
             }
-            let frame_res = if let Some(dl) = deadline {
-                let mut reader = self.reader.lock().await;
-                match tokio::time::timeout_at(dl, read_frame_locked(&mut reader, &self.heartbeat)).await {
-                    Ok(res) => res,
-                    Err(_) => {
-                        // Timeout can interrupt read_frame_locked mid-header/payload and
-                        // discard in-flight fragments; permanently close the stream.
-                        self.mark_closed();
-                        return Err(WsError::Timeout);
-                    }
-                }
-            } else {
-                self.read_frame().await
-            };
 
-            let (fin, opcode, payload) = match frame_res {
-                Ok(v) => v,
-                Err(e) => {
-                    self.mark_closed();
-                    return Err(e);
+            let (fin, opcode) = {
+                let mut reader = self.reader.lock().await;
+                let frame_fut = read_frame_locked_into(
+                    &mut reader,
+                    &self.last_frame_activity_ms,
+                    &self.awaiting_pong_active,
+                    &self.awaiting_pong,
+                    out,
+                );
+                if let Some(dl) = deadline {
+                    match tokio::time::timeout_at(dl, frame_fut).await {
+                        Ok(Ok(meta)) => meta,
+                        Ok(Err(e)) => {
+                            self.mark_closed();
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            self.mark_closed();
+                            return Err(WsError::Timeout);
+                        }
+                    }
+                } else {
+                    match frame_fut.await {
+                        Ok(meta) => meta,
+                        Err(e) => {
+                            self.mark_closed();
+                            return Err(e);
+                        }
+                    }
                 }
             };
 
             match opcode {
                 OP_CLOSE => {
                     self.mark_closed();
-                    if payload.len() == 1 {
+                    if out.len() == 1 {
                         return Err(WsError::Other(
                             "WebSocket protocol error: invalid 1-byte close payload".to_string(),
                         ));
                     }
-                    let code = if payload.len() >= 2 {
-                        u16::from_be_bytes([payload[0], payload[1]])
+                    let code = if out.len() >= 2 {
+                        u16::from_be_bytes([out[0], out[1]])
                     } else {
                         1005
                     };
-                    let reason = if payload.len() > 2 {
-                        String::from_utf8_lossy(&payload[2..]).to_string()
+                    let reason = if out.len() > 2 {
+                        String::from_utf8_lossy(&out[2..]).to_string()
                     } else {
                         String::new()
                     };
                     ldebug!("WebSocket remote OP_CLOSE code={} reason='{}'", code, reason);
-                    let mut close_payload = payload;
-                    if close_payload.len() > 2 {
-                        close_payload.truncate(2);
-                    }
-                    let reply = build_frame(OP_CLOSE, &close_payload, true);
+                    let close_len = out.len().min(2);
                     let reply_timeout = deadline
                         .map(|dl| {
                             WS_CONTROL_TIMEOUT
@@ -1644,7 +1780,11 @@ impl RawWebSocket {
                         })
                         .unwrap_or(WS_CONTROL_TIMEOUT);
                     if !reply_timeout.is_zero() {
-                        let _ = self.write_frame(&reply, reply_timeout).await;
+                        let mut writer = self.writer.lock().await;
+                        writer.scratch.clear();
+                        append_frame_ext(&mut writer.scratch, OP_CLOSE, &out[..close_len], true, true);
+                        let WriterState { half, scratch } = &mut *writer;
+                        let _ = self.write_buf_locked(half, scratch, reply_timeout).await;
                     }
                     return Err(WsError::Io(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -1657,7 +1797,6 @@ impl RawWebSocket {
                 }
                 OP_PING => {
                     self.record_frame_activity();
-                    let pong = build_frame(OP_PONG, &payload, true);
                     let pong_timeout = match deadline {
                         Some(dl) => {
                             let rem = dl.saturating_duration_since(tokio::time::Instant::now());
@@ -1669,11 +1808,17 @@ impl RawWebSocket {
                         }
                         None => WS_CONTROL_TIMEOUT,
                     };
-                    self.write_frame(&pong, pong_timeout).await?;
+                    {
+                        let mut writer = self.writer.lock().await;
+                        writer.scratch.clear();
+                        append_frame_ext(&mut writer.scratch, OP_PONG, out, true, true);
+                        let WriterState { half, scratch } = &mut *writer;
+                        self.write_buf_locked(half, scratch, pong_timeout).await?;
+                    }
                     continue;
                 }
                 OP_PONG => {
-                    self.record_pong(&payload);
+                    self.record_pong(out);
                     continue;
                 }
                 OP_TEXT | OP_BINARY => {
@@ -1686,24 +1831,25 @@ impl RawWebSocket {
                         ));
                     }
                     if fin {
-                        return Ok(payload);
+                        return Ok(());
                     } else {
-                        assembling_buf = Some(payload);
+                        assembling_buf = Some(std::mem::take(out));
                     }
                 }
                 OP_CONTINUATION => {
                     self.record_frame_activity();
                     if let Some(mut buf) = assembling_buf.take() {
-                        if (buf.len() as u64) + (payload.len() as u64) > MAX_FRAME_PAYLOAD {
+                        if (buf.len() as u64) + (out.len() as u64) > MAX_FRAME_PAYLOAD {
                             self.mark_closed();
                             return Err(WsError::Other(format!(
                                 "reassembled frame too large: {} bytes",
-                                buf.len() + payload.len()
+                                buf.len() + out.len()
                             )));
                         }
-                        buf.extend_from_slice(&payload);
+                        buf.extend_from_slice(out);
                         if fin {
-                            return Ok(buf);
+                            *out = buf;
+                            return Ok(());
                         } else {
                             assembling_buf = Some(buf);
                         }
@@ -1725,21 +1871,26 @@ impl RawWebSocket {
             }
         }
     }
-
-    async fn read_frame(&self) -> Result<(bool, u8, Vec<u8>), WsError> {
-        let mut reader = self.reader.lock().await;
-        read_frame_locked(&mut reader, &self.heartbeat).await
-    }
 }
 
 pub const MAX_FRAME_PAYLOAD: u64 = 16 * 1024 * 1024;
 
-async fn read_frame_locked(
+async fn read_frame_locked_into(
     reader: &mut BufReader<tokio::io::ReadHalf<WsStream>>,
-    heartbeat: &parking_lot::Mutex<HeartbeatState>,
-) -> Result<(bool, u8, Vec<u8>), WsError> {
+    last_frame_activity_ms: &AtomicU64,
+    awaiting_pong_active: &AtomicBool,
+    awaiting_pong: &parking_lot::Mutex<Option<(u64, Instant)>>,
+    out: &mut Vec<u8>,
+) -> Result<(bool, u8), WsError> {
     let mut hdr = [0u8; 2];
-    read_exact_active(reader, &mut hdr, heartbeat).await?;
+    read_exact_active(
+        reader,
+        &mut hdr,
+        last_frame_activity_ms,
+        awaiting_pong_active,
+        awaiting_pong,
+    )
+    .await?;
 
     let fin = (hdr[0] & 0x80) != 0;
     let rsv = hdr[0] & 0x70;
@@ -1785,11 +1936,25 @@ async fn read_frame_locked(
 
     if length == 126 {
         let mut buf = [0u8; 2];
-        read_exact_active(reader, &mut buf, heartbeat).await?;
+        read_exact_active(
+            reader,
+            &mut buf,
+            last_frame_activity_ms,
+            awaiting_pong_active,
+            awaiting_pong,
+        )
+        .await?;
         length = BigEndian::read_u16(&buf) as u64;
     } else if length == 127 {
         let mut buf = [0u8; 8];
-        read_exact_active(reader, &mut buf, heartbeat).await?;
+        read_exact_active(
+            reader,
+            &mut buf,
+            last_frame_activity_ms,
+            awaiting_pong_active,
+            awaiting_pong,
+        )
+        .await?;
         length = BigEndian::read_u64(&buf);
     }
 
@@ -1799,24 +1964,41 @@ async fn read_frame_locked(
             length, MAX_FRAME_PAYLOAD
         )));
     }
-    let mut payload = vec![0u8; length as usize];
-    if length > 0 {
-        read_exact_active(reader, &mut payload, heartbeat).await?;
+    let len = length as usize;
+    out.resize(len, 0);
+    if len > 0 {
+        read_exact_active(
+            reader,
+            out,
+            last_frame_activity_ms,
+            awaiting_pong_active,
+            awaiting_pong,
+        )
+        .await?;
     }
-    Ok((fin, opcode, payload))
+    Ok((fin, opcode))
 }
 
 async fn read_exact_active(
     reader: &mut BufReader<tokio::io::ReadHalf<WsStream>>,
     mut remaining: &mut [u8],
-    heartbeat: &parking_lot::Mutex<HeartbeatState>,
+    last_frame_activity_ms: &AtomicU64,
+    awaiting_pong_active: &AtomicBool,
+    awaiting_pong: &parking_lot::Mutex<Option<(u64, Instant)>>,
 ) -> Result<(), WsError> {
+    let mut reads = 0u32;
     while !remaining.is_empty() {
         let n = reader.read(remaining).await?;
         if n == 0 {
             return Err(WsError::Io(std::io::ErrorKind::UnexpectedEof.into()));
         }
-        heartbeat.lock().last_frame_activity = Instant::now();
+        reads += 1;
+        if reads > 1 {
+            last_frame_activity_ms.store(heartbeat_now_ms(), Ordering::Relaxed);
+            if awaiting_pong_active.swap(false, Ordering::AcqRel) {
+                *awaiting_pong.lock() = None;
+            }
+        }
         remaining = &mut remaining[n..];
     }
     Ok(())
@@ -1911,12 +2093,12 @@ fn apply_tcp_keepalive(socket: &socket2::Socket) {
         // can stay in RRC_IDLE (~5 mW), while userspace WebSocket PINGs coalesce at >= 60s.
         (180, 30)
     } else if crate::config::MOBILE_NETWORK.load(Ordering::Relaxed) {
-        // Active screen + cellular: userspace WS PING probes at 25s, so kernel SO_KEEPALIVE
-        // acts only as a 45s dead-socket safety net without duplicate 20s radio tail wakeups.
-        (45, 10)
+        // Active screen + cellular: userspace WS PING probes at 45s (20s pong deadline),
+        // so kernel SO_KEEPALIVE stays strictly above (75s) to prevent duplicate radio tail wakeups.
+        (75, 15)
     } else {
-        // Active screen + broadband Wi-Fi / Ethernet: 60s avoids Wi-Fi DTIM wakeup churn.
-        (60, 10)
+        // Active screen + broadband Wi-Fi / Ethernet: 90s stays strictly above 60s+20s WS heartbeat.
+        (90, 15)
     };
     #[allow(unused_mut)]
     let mut ka = socket2::TcpKeepalive::new()
@@ -2190,7 +2372,7 @@ pub async fn ws_upgrade_stream(
         Err(_) => return Err(WsError::Timeout),
     }
 
-    let mut bufreader = BufReader::with_capacity(128 * 1024, read_half);
+    let mut bufreader = BufReader::with_capacity(32 * 1024, read_half);
 
     let mut response_lines: Vec<String> = Vec::new();
     let read_result = tokio::time::timeout(timeout, async {
@@ -2280,9 +2462,13 @@ pub async fn ws_upgrade_stream(
         let colo = crate::node_independence::extract_cf_colo(&headers);
         let cf_ray = headers.get("cf-ray").cloned().unwrap_or_else(|| "-".to_string());
         ldebug!("WebSocket upgrade 101: colo={} cf-ray={}", colo, cf_ray);
+        let now_ms = heartbeat_now_ms();
         return Ok(RawWebSocket {
             reader: tokio::sync::Mutex::new(bufreader),
-            writer: tokio::sync::Mutex::new(write_half),
+            writer: tokio::sync::Mutex::new(WriterState {
+                half: write_half,
+                scratch: Vec::with_capacity(4096),
+            }),
             #[cfg(any(unix, windows))]
             raw_sock,
             closed: AtomicBool::new(false),
@@ -2290,11 +2476,10 @@ pub async fn ws_upgrade_stream(
             buffered_payload: tokio::sync::Mutex::new(None),
             early_data_sent: early_data_applied,
             flow_controlled: false,
-            heartbeat: parking_lot::Mutex::new(HeartbeatState {
-                last_frame_activity: Instant::now(),
-                last_send_activity: Instant::now(),
-                awaiting_pong: None,
-            }),
+            last_frame_activity_ms: AtomicU64::new(now_ms),
+            last_send_activity_ms: AtomicU64::new(now_ms),
+            awaiting_pong_active: AtomicBool::new(false),
+            awaiting_pong: parking_lot::Mutex::new(None),
             heartbeat_nonce: AtomicU64::new(0),
             recovery_scope: host_header.to_string(),
             peer_ip: parking_lot::RwLock::new(None),
@@ -2367,6 +2552,12 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
     use_tls: bool,
 ) -> Result<(RawWebSocket, SocketAddr), WsError> {
     let expected = crate::generation_guard::snapshot();
+    if crate::network_profile::is_network_offline() {
+        return Err(WsError::Io(std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            "network offline",
+        )));
+    }
     if addrs.is_empty() {
         return Err(WsError::Other(
             "no candidate addresses provided".to_string(),
@@ -2381,13 +2572,13 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
     let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
     let max_cands = if is_mobile { 4 } else { 6 };
     let addrs = &ordered_addrs[..ordered_addrs.len().min(max_cands)];
-    let max_concurrent_he = if is_mobile { 3 } else { 4 };
+    let max_concurrent_he = if is_mobile { 2 } else { 3 };
 
     let stagger_delay = compute_happy_eyeballs_delay();
     let num_addrs = addrs.len();
 
     let (winner_tx, mut winner_rx) = tokio::sync::mpsc::channel::<(RawWebSocket, SocketAddr)>(1);
-    let (err_tx, mut err_rx) = tokio::sync::mpsc::channel::<(usize, WsError)>(num_addrs);
+    let (err_tx, mut err_rx) = tokio::sync::mpsc::channel::<(usize, bool, WsError)>(num_addrs);
     let cancel_token = CancellationToken::new();
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(num_addrs);
 
@@ -2402,12 +2593,14 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
     let early_data_holder = early_data.map(|d| Arc::new(tokio::sync::Mutex::new(Some(d.to_vec()))));
     let mut next_idx = 0;
     let mut remaining_active: usize = 0;
+    let mut v4_unreachable = false;
+    let mut v6_unreachable = false;
     let mut last_error = WsError::Other("all connection candidates failed".to_string());
 
     let spawn_candidate = |idx: usize,
                            addr: SocketAddr,
                            winner_tx: tokio::sync::mpsc::Sender<(RawWebSocket, SocketAddr)>,
-                           err_tx: tokio::sync::mpsc::Sender<(usize, WsError)>,
+                           err_tx: tokio::sync::mpsc::Sender<(usize, bool, WsError)>,
                            cancel: CancellationToken,
                            early_data_holder: Option<Arc<tokio::sync::Mutex<Option<Vec<u8>>>>>,
                            tls_sni: String,
@@ -2415,6 +2608,7 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                            path: String|
      -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            let is_v6 = addr.is_ipv6();
             if cancel.is_cancelled() {
                 return;
             }
@@ -2427,7 +2621,7 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                     &host_header,
                     crate::recovery::RecoveryCause::TcpTimeout,
                 );
-                let _ = err_tx.send((idx, WsError::Timeout)).await;
+                let _ = err_tx.send((idx, is_v6, WsError::Timeout)).await;
                 return;
             }
 
@@ -2670,7 +2864,7 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                 }
                 Err(WsError::Canceled) => {}
                 Err(e) => {
-                    let _ = err_tx.send((idx, e)).await;
+                    let _ = err_tx.send((idx, is_v6, e)).await;
                 }
             }
         })
@@ -2708,11 +2902,48 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                 }
             }
             err_msg = err_rx.recv() => {
-                if let Some((_idx, e)) = err_msg {
+                if let Some((_idx, failed_v6, e)) = err_msg {
+                    let fatal_all = matches!(
+                        &e,
+                        WsError::Io(io_e)
+                            if io_e.kind() == std::io::ErrorKind::PermissionDenied
+                                || {
+                                    #[cfg(unix)]
+                                    { io_e.raw_os_error() == Some(libc::ENETDOWN) }
+                                    #[cfg(windows)]
+                                    { io_e.raw_os_error() == Some(10050) }
+                                    #[cfg(not(any(unix, windows)))]
+                                    { false }
+                                }
+                    );
+                    if fatal_all {
+                        v4_unreachable = true;
+                        v6_unreachable = true;
+                    } else if is_network_unreachable_error(&e) {
+                        if failed_v6 {
+                            v6_unreachable = true;
+                        } else {
+                            v4_unreachable = true;
+                        }
+                    }
+
                     last_error = e;
                     remaining_active = remaining_active.saturating_sub(1);
 
-                    // Fast Failover: immediately launch next candidate if available
+                    while next_idx < num_addrs {
+                        let cand_v6 = addrs[next_idx].is_ipv6();
+                        if (cand_v6 && v6_unreachable) || (!cand_v6 && v4_unreachable) {
+                            next_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if fatal_all || (v4_unreachable && v6_unreachable) {
+                        break;
+                    }
+
+                    // Fast Failover: immediately launch next reachable candidate if available
                     if next_idx < num_addrs {
                         let target_addr = addrs[next_idx];
                         let cand_idx = next_idx;
@@ -2737,22 +2968,34 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                 }
             }
             _ = stagger_timer.tick(), if next_idx < num_addrs && remaining_active < max_concurrent_he => {
-                let target_addr = addrs[next_idx];
-                let cand_idx = next_idx;
-                next_idx += 1;
-                remaining_active += 1;
+                while next_idx < num_addrs {
+                    let cand_v6 = addrs[next_idx].is_ipv6();
+                    if (cand_v6 && v6_unreachable) || (!cand_v6 && v4_unreachable) {
+                        next_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if next_idx < num_addrs {
+                    let target_addr = addrs[next_idx];
+                    let cand_idx = next_idx;
+                    next_idx += 1;
+                    remaining_active += 1;
 
-                tasks.push(spawn_candidate(
-                    cand_idx,
-                    target_addr,
-                    winner_tx.clone(),
-                    err_tx.clone(),
-                    cancel_token.clone(),
-                    early_data_holder.clone(),
-                    tls_sni.to_string(),
-                    host_header.to_string(),
-                    path.to_string(),
-                ));
+                    tasks.push(spawn_candidate(
+                        cand_idx,
+                        target_addr,
+                        winner_tx.clone(),
+                        err_tx.clone(),
+                        cancel_token.clone(),
+                        early_data_holder.clone(),
+                        tls_sni.to_string(),
+                        host_header.to_string(),
+                        path.to_string(),
+                    ));
+                } else if remaining_active == 0 {
+                    break;
+                }
             }
         }
     }

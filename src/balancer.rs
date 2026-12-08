@@ -752,6 +752,7 @@ impl Balancer {
             .entry(domain_norm.clone())
             .or_insert_with(|| DomainStats::new(domain_norm.clone()));
 
+        entry.consecutive_failures = 0;
         match entry.probe_rtt_ms {
             Some(old_lat) => {
                 entry.probe_rtt_ms = Some((old_lat * 7 + latency_ms * 3) / 10);
@@ -1321,5 +1322,27 @@ mod tests {
             &std::collections::HashSet::new(),
         );
         assert_eq!(dc1.len(), 2);
+    }
+
+    #[test]
+    fn test_balancer_probe_rtt_updates_healthy_domain_count_and_recovers_failures() {
+        let mut b = Balancer::new();
+        b.set_network_generation(1);
+        b.update_domains_list(&["pclead.co.uk".to_string(), "sadnews.co.uk".to_string()]);
+
+        // Transient failure leaves domain unhealthy until probe/pool connect succeeds.
+        b.record_failure(1, 2, false, "pclead.co.uk");
+        let before = b.get_health_summary();
+        assert_eq!(before.healthy_domain_count, 0);
+
+        // Probe / warm-pool connect RTT makes domain healthy even before useful payload RX.
+        b.record_probe_rtt(1, 2, false, "pclead.co.uk", 85);
+        b.ensure_active_domain_if_unset(2, false, "pclead.co.uk");
+
+        let after = b.get_health_summary();
+        assert_eq!(after.healthy_domain_count, 1);
+        assert_eq!(after.total_domain_count, 2);
+        assert_eq!(after.active_domain.as_deref(), Some("pclead.co.uk"));
+        assert_eq!(after.min_probe_rtt_ms, Some(85));
     }
 }
