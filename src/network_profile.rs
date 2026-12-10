@@ -73,11 +73,11 @@ impl Default for NetworkProfile {
             generation: 1,
             validated: true,
             suspended: false,
-            metered: false,
+            metered: cfg!(target_os = "android"),
             roaming: false,
             congested: false,
             transport: crate::platform::default_transport().to_string(),
-            cellular: false,
+            cellular: cfg!(target_os = "android"),
             wifi: false,
             estimated_down_kbps: 0,
             estimated_up_kbps: 0,
@@ -87,7 +87,7 @@ impl Default for NetworkProfile {
             transport_sli: TransportSli::default(),
             happy_eyeballs_delay_ms: 0,
             ip_family_preference: crate::platform::default_ip_family_preference().to_string(),
-            websocket_keep_alive_seconds: 0,
+            websocket_keep_alive_seconds: 60,
         }
     }
 }
@@ -170,7 +170,8 @@ static EFFECTIVE_NETWORK_PROFILE: Lazy<RwLock<NetworkProfile>> =
 
 pub fn apply_profile(profile: NetworkProfile) -> NetworkProfile {
     let effective = profile.normalized();
-    crate::generation_guard::change_profile(effective.generation, || {
+    let mut generation_changed_to: Option<u64> = None;
+    let applied = crate::generation_guard::change_profile(effective.generation, || {
         let (
             previous_generation,
             previous_screen_on,
@@ -220,11 +221,16 @@ pub fn apply_profile(profile: NetworkProfile) -> NetworkProfile {
             if effective.generation != previous_generation {
                 crate::budget::DIAL_BUDGET.notify_generation_change(effective.generation);
                 crate::balancer::BALANCER.write().notify_generation_change(effective.generation);
+                generation_changed_to = Some(effective.generation);
             }
         }
         (effective, policy_changed)
     })
-    .unwrap_or_else(get_profile)
+    .unwrap_or_else(get_profile);
+    if let Some(new_gen) = generation_changed_to {
+        crate::autopilot::on_network_generation_changed(new_gen);
+    }
+    applied
 }
 
 pub fn set_profile_json(json: &str) -> Result<NetworkProfile, String> {
@@ -294,7 +300,11 @@ pub fn update_runtime_power(screen_on: bool, power_save_mode: bool) -> bool {
     }
     profile.screen_on = screen_on;
     profile.power_save_mode = power_save_mode;
+    let going_sleep_cellular = !screen_on && MOBILE_NETWORK.load(Ordering::Relaxed) && crate::autopilot::is_auto_pilot_enabled();
     apply_profile(profile);
+    if going_sleep_cellular {
+        crate::socks5::scrub_idle_warm_pool();
+    }
     woke_up
 }
 

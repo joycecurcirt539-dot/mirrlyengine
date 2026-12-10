@@ -1,0 +1,1648 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>mirrlyengine · Benchmark Inspector</title>
+<style>
+  :root {
+    --bg: #000000;
+    --surface: #050507;
+    --surface-elev: #08080b;
+    --border: #222226;
+    --border-hair: rgba(34, 34, 38, 0.85);
+    --border-bright: #34343c;
+    --text: #ffffff;
+    --muted: #888894;
+    --dim: #555562;
+    --cyan: #00f5d4;
+    --mint: #00ff87;
+    --violet: #b388ff;
+    --amber: #ffa000;
+    --crimson: #ff1744;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    line-height: 1.42;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(900px 420px at 12% -8%, rgba(0, 245, 212, 0.045), transparent 60%),
+      radial-gradient(760px 380px at 88% 0%, rgba(179, 136, 255, 0.035), transparent 58%);
+    z-index: 0;
+  }
+
+  .shell {
+    position: relative;
+    z-index: 1;
+    max-width: 1380px;
+    margin: 0 auto;
+    padding: 20px 22px 44px;
+  }
+
+  /* Top Header */
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 14px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .brand-mark {
+    width: 34px;
+    height: 34px;
+    flex: 0 0 34px;
+    display: grid;
+    place-items: center;
+    border: 1px solid rgba(0, 245, 212, 0.42);
+    border-radius: 8px;
+    background: rgba(0, 245, 212, 0.04);
+  }
+
+  .brand h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--text);
+  }
+
+  .brand .sub {
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    margin-top: 2px;
+  }
+
+  .loaders {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .btn {
+    background: transparent;
+    color: var(--text);
+    border: 1px solid var(--border-bright);
+    border-radius: 7px;
+    padding: 6px 11px;
+    font-size: 11.5px;
+    font-weight: 500;
+    font-family: var(--font-sans);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+
+  .btn:hover { border-color: var(--cyan); background: rgba(0, 245, 212, 0.05); }
+  .btn.slot-a { border-color: rgba(0, 245, 212, 0.55); }
+  .btn.slot-b { border-color: rgba(179, 136, 255, 0.55); }
+  .btn.slot-b:hover { border-color: var(--violet); background: rgba(179, 136, 255, 0.06); }
+
+  input[type="file"] { display: none; }
+
+  .drop-banner {
+    border: 1px dashed var(--border-bright);
+    background: transparent;
+    border-radius: 10px;
+    padding: 28px;
+    text-align: center;
+    color: var(--muted);
+    margin-bottom: 16px;
+  }
+  .drop-banner.drag { border-color: var(--cyan); color: var(--text); }
+
+  /* Metadata Strip */
+  .meta-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+
+  .pill {
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .dot-a, .dot-b, .dot-ok {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+  .dot-a { background: var(--cyan); box-shadow: 0 0 8px rgba(0, 245, 212, 0.65); }
+  .dot-b { background: var(--violet); box-shadow: 0 0 8px rgba(179, 136, 255, 0.65); }
+  .dot-ok { background: var(--mint); }
+
+  /* Grouped Outline Containers (MirrlyUI + minimal-ui-architecture) */
+  .group-card {
+    background: rgba(5, 5, 7, 0.78);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    margin-bottom: 14px;
+    overflow: hidden;
+  }
+
+  .group-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border-hair);
+  }
+
+  .group-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--text);
+    margin: 0;
+  }
+
+  .group-note {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .group-body {
+    padding: 14px 16px;
+  }
+
+  /* Hero Score Section */
+  .hero-grid {
+    display: grid;
+    grid-template-columns: 348px 1fr;
+    gap: 0;
+  }
+
+  @media (max-width: 960px) {
+    .hero-grid { grid-template-columns: 1fr; }
+  }
+
+  .hero-gauge-col {
+    padding: 16px 18px;
+    border-right: 1px solid var(--border-hair);
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+
+  @media (max-width: 960px) {
+    .hero-gauge-col {
+      border-right: none;
+      border-bottom: 1px solid var(--border-hair);
+    }
+  }
+
+  .gauge-wrap {
+    position: relative;
+    width: 122px;
+    height: 122px;
+    flex: 0 0 122px;
+  }
+
+  .gauge-center {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+  }
+
+  .gauge-score {
+    font-family: var(--font-mono);
+    font-size: 28px;
+    font-weight: 700;
+    line-height: 1;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .gauge-max {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-top: 3px;
+  }
+
+  .hero-verdict-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+
+  .hero-verdict-tier {
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--cyan);
+    margin-top: 3px;
+    white-space: nowrap;
+  }
+
+  .hero-verdict-sub {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 6px;
+    line-height: 1.45;
+  }
+
+  .hero-breakdown-col {
+    padding: 14px 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 9px;
+  }
+
+  .pillar-row {
+    display: grid;
+    grid-template-columns: 205px 1fr 182px;
+    align-items: center;
+    gap: 12px;
+  }
+
+  @media (max-width: 640px) {
+    .pillar-row { grid-template-columns: 1fr; gap: 4px; }
+  }
+
+  .pillar-name {
+    font-size: 11.5px;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pillar-track {
+    height: 6px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+
+  .pillar-fill {
+    height: 100%;
+    border-radius: 2px;
+  }
+
+  .pillar-val {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    text-align: right;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .pillar-val strong { color: var(--text); }
+
+  /* Grouped KPI Hairline Strip */
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    border-top: 1px solid var(--border-hair);
+  }
+
+  @media (max-width: 1100px) {
+    .kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (max-width: 600px) {
+    .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  .kpi-cell {
+    padding: 11px 14px;
+    border-right: 1px solid var(--border-hair);
+  }
+  .kpi-cell:last-child { border-right: none; }
+
+  .kpi-label {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+
+  .kpi-val {
+    font-family: var(--font-mono);
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--text);
+    margin-top: 3px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .kpi-sub {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* 2-Column Analytical Charts */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 14px;
+  }
+
+  @media (max-width: 980px) {
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+
+  .grid-2 .group-card {
+    margin-bottom: 0;
+  }
+
+  canvas.chart {
+    width: 100%;
+    height: 248px;
+    display: block;
+  }
+
+  canvas.chart-tall {
+    width: 100%;
+    height: 280px;
+    display: block;
+  }
+
+  select {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border-bright);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 11px;
+    font-family: var(--font-mono);
+  }
+
+  /* Grouped Diagnostics Hairline List */
+  .diag-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  @media (max-width: 820px) {
+    .diag-grid { grid-template-columns: 1fr; }
+  }
+
+  .diag-row {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-hair);
+    border-right: 1px solid var(--border-hair);
+    border-left: 2px solid transparent;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .diag-row.sev-pass { border-left-color: var(--mint); }
+  .diag-row.sev-warn { border-left-color: var(--amber); }
+  .diag-row.sev-fail { border-left-color: var(--crimson); }
+
+  .diag-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .diag-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .diag-status {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+  }
+  .diag-status.sev-pass { color: var(--mint); }
+  .diag-status.sev-warn { color: var(--amber); }
+  .diag-status.sev-fail { color: var(--crimson); }
+
+  .diag-detail {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  /* A/B Impact Duels */
+  .ab-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  }
+
+  .ab-row {
+    padding: 12px 16px;
+    border-right: 1px solid var(--border-hair);
+    border-bottom: 1px solid var(--border-hair);
+  }
+
+  .ab-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+    margin-bottom: 6px;
+  }
+
+  .ab-metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+
+  .ab-metric-label { color: var(--muted); font-size: 10px; text-transform: uppercase; }
+  .ab-metric-val { font-size: 13px; font-weight: 700; margin-top: 1px; }
+
+  /* Tables */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+  }
+
+  th, td {
+    text-align: left;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-hair);
+    font-size: 11.5px;
+  }
+
+  th {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    background: rgba(255, 255, 255, 0.015);
+  }
+
+  td.num, th.num {
+    text-align: right;
+    font-family: var(--font-mono);
+  }
+
+  tr:last-child td { border-bottom: none; }
+
+  .suite-tag {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    letter-spacing: 0.04em;
+    color: var(--cyan);
+    margin-right: 6px;
+  }
+  .suite-tag.stress { color: var(--violet); }
+
+  .delta-pos { color: var(--mint); font-family: var(--font-mono); }
+  .delta-warn { color: var(--amber); font-family: var(--font-mono); }
+  .delta-neg { color: var(--crimson); font-family: var(--font-mono); }
+  .delta-flat { color: var(--muted); font-family: var(--font-mono); }
+
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#00f5d4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 17V7l8 5 8-5v10" />
+          <path d="M4 17l8 4 8-4" />
+          <circle cx="12" cy="12" r="1.5" fill="#00f5d4" stroke="none" />
+        </svg>
+      </div>
+      <div>
+        <h1>mirrlyengine · Аналитический отчёт бенчмарка</h1>
+        <div class="sub">Изолированный стенд производительности · Пропускная способность · Латентность · Устойчивость к ТСПУ · Энергопрофиль</div>
+      </div>
+    </div>
+    <div class="loaders">
+      <label class="btn slot-a">
+        Загрузить A
+        <input id="fileA" type="file" accept=".json,application/json" />
+      </label>
+      <label class="btn slot-b">
+        Сравнить B
+        <input id="fileB" type="file" accept=".json,application/json" />
+      </label>
+      <button id="pasteBtn" class="btn">Вставить JSON</button>
+      <button id="clearBBtn" class="btn hidden">Сбросить B</button>
+    </div>
+  </div>
+
+  <div id="emptyDrop" class="drop-banner">
+    Перетащите один или два файла отчёта JSON или выберите через Загрузить A · Сравнить B.
+  </div>
+
+  <div id="dashboard" class="hidden">
+    <div id="metaStrip" class="meta-strip"></div>
+
+    <!-- Hero Score + Formula Breakdown + Hairline KPIs -->
+    <div class="group-card">
+      <div class="group-head">
+        <h2 class="group-title">Интегральный балл и разбивка по подсистемам</h2>
+        <span id="scoreFormulaNote" class="group-note"></span>
+      </div>
+      <div class="hero-grid">
+        <div class="hero-gauge-col">
+          <div class="gauge-wrap">
+            <svg width="122" height="122" viewBox="0 0 122 122">
+              <circle cx="61" cy="61" r="52" fill="none" stroke="#1b1b20" stroke-width="7" />
+              <circle id="gaugeArc" cx="61" cy="61" r="52" fill="none" stroke="#00f5d4" stroke-width="7"
+                stroke-linecap="round" stroke-dasharray="326.73" stroke-dashoffset="326.73"
+                transform="rotate(-90 61 61)" />
+            </svg>
+            <div class="gauge-center">
+              <div id="heroScoreVal" class="gauge-score">0</div>
+              <div class="gauge-max">из 1060</div>
+            </div>
+          </div>
+          <div>
+            <div class="hero-verdict-title">Оценка стенда</div>
+            <div id="heroTier" class="hero-verdict-tier">---</div>
+            <div id="heroVerdictSub" class="hero-verdict-sub"></div>
+          </div>
+        </div>
+        <div id="pillarBreakdown" class="hero-breakdown-col"></div>
+      </div>
+      <div id="kpiGrid" class="kpi-strip"></div>
+    </div>
+
+    <!-- Android Power Telemetry (when present) -->
+    <div id="androidPowerPanel" class="group-card hidden">
+      <div class="group-head">
+        <h2 class="group-title">Энергопотребление и термальная телеметрия Android</h2>
+        <span id="powerModeTag" class="group-note"></span>
+      </div>
+      <div id="powerKpi" class="kpi-strip"></div>
+    </div>
+
+    <!-- 2x2 + 2 Analytical Charts -->
+    <div class="grid-2">
+      <div class="group-card">
+        <div class="group-head">
+          <h2 class="group-title">Таймлайн потока и нагрузки CPU</h2>
+          <select id="scenarioSelect"></select>
+        </div>
+        <div class="group-body">
+          <canvas id="timelineChart" class="chart"></canvas>
+        </div>
+      </div>
+      <div class="group-card">
+        <div class="group-head">
+          <h2 class="group-title">Динамика p99, Chat RPS и памяти RSS</h2>
+          <span id="stormNote" class="group-note">стабильность под нагрузкой</span>
+        </div>
+        <div class="group-body">
+          <canvas id="stabilityChart" class="chart"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="group-card">
+        <div class="group-head">
+          <h2 class="group-title">Профиль задержек · p50 · p95 · p99</h2>
+          <span class="group-note">миллисекунды · меньше лучше</span>
+        </div>
+        <div class="group-body">
+          <canvas id="latencyChart" class="chart-tall"></canvas>
+        </div>
+      </div>
+      <div class="group-card">
+        <div class="group-head">
+          <h2 class="group-title">Скорость сценариев против цены CPU</h2>
+          <span class="group-note">Mbps и CPU мс/МБ · логарифмическая шкала</span>
+        </div>
+        <div class="group-body">
+          <canvas id="scenarioBarChart" class="chart-tall"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="group-card">
+        <div class="group-head">
+          <h2 class="group-title">Криптоядро и микрооперации Zero-I/O</h2>
+          <span class="group-note">ns/op · пропускная способность</span>
+        </div>
+        <div class="group-body">
+          <canvas id="microChart" class="chart"></canvas>
+        </div>
+      </div>
+      <div class="group-card">
+        <div class="group-head">
+          <h2 class="group-title">Запас прочности по порогам отказа</h2>
+          <span class="group-note">фактическое значение против лимита</span>
+        </div>
+        <div class="group-body">
+          <canvas id="headroomChart" class="chart"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <!-- Weak Spots & Stress Diagnostics -->
+    <div id="diagPanel" class="group-card hidden">
+      <div class="group-head">
+        <h2 class="group-title">Автоматический аудит узких мест и стресс-тестов</h2>
+        <span id="diagSummaryNote" class="group-note"></span>
+      </div>
+      <div id="diagList" class="diag-grid"></div>
+    </div>
+
+    <!-- A/B Impact Duels -->
+    <div id="abPanel" class="group-card hidden">
+      <div class="group-head">
+        <h2 class="group-title">A/B дуэли режимов протокола и обхода ТСПУ</h2>
+        <span class="group-note">фактический оверхед и выигрыш</span>
+      </div>
+      <div id="abList" class="ab-list"></div>
+    </div>
+
+    <!-- Scenarios Table -->
+    <div class="group-card">
+      <div class="group-head">
+        <h2 class="group-title">Сводная таблица сетевых сценариев</h2>
+        <span class="group-note">изолированные рантаймы mirrly-bench-eng и mirrly-bench-io</span>
+      </div>
+      <div style="overflow-x:auto">
+        <table id="scenariosTable"></table>
+      </div>
+    </div>
+
+    <!-- Microbenchmarks Table -->
+    <div id="microPanel" class="group-card hidden">
+      <div class="group-head">
+        <h2 class="group-title">Матрица микробенчмарков ядра</h2>
+        <span class="group-note">AES-256-CTR · MsgSplitter · FakeTLS · Ring AEAD · Balancer</span>
+      </div>
+      <div style="overflow-x:auto">
+        <table id="microTable"></table>
+      </div>
+    </div>
+
+    <!-- Live WAN Probes -->
+    <div id="livePanel" class="group-card hidden">
+      <div class="group-head">
+        <h2 class="group-title">Живые WAN-пробы маршрутов</h2>
+        <span class="group-note">реальная доступность узлов</span>
+      </div>
+      <div style="overflow-x:auto">
+        <table id="liveTable"></table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!--EMBEDDED_REPORT_SLOT-->
+<!--EMBEDDED_REPORT_B_SLOT-->
+
+<script>
+(function () {
+  let reportA = null;
+  let reportB = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function fmt(n, d = 1) {
+    if (n === null || n === undefined || Number.isNaN(n)) return '-';
+    return Number(n).toFixed(d);
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function normalizeReport(raw) {
+    if (raw && raw.report && raw.report.scenarios) return raw.report;
+    return raw;
+  }
+
+  function isComplementarySuiteMode() {
+    if (!reportA || !reportB) return false;
+    const mA = (reportA.config?.mode || '').toLowerCase();
+    const mB = (reportB.config?.mode || '').toLowerCase();
+    return mA !== mB && (mB === 'gauntlet' || mA === 'gauntlet');
+  }
+
+  function getUnifiedScenarios() {
+    const listA = (reportA?.scenarios || []).map((s) => ({ ...s, _suite: reportA.config?.mode || 'full' }));
+    if (!isComplementarySuiteMode()) return listA;
+    const seen = new Set(listA.map((s) => s.id));
+    const listB = (reportB?.scenarios || [])
+      .filter((s) => !seen.has(s.id))
+      .map((s) => ({ ...s, _suite: reportB.config?.mode || 'gauntlet' }));
+    return [...listA, ...listB];
+  }
+
+  function getUnifiedDiagnostics() {
+    const dA = reportA?.diagnostics || [];
+    const dB = reportB?.diagnostics || [];
+    const seen = new Set();
+    const out = [];
+    for (const d of [...dA, ...dB]) {
+      if (!seen.has(d.id)) {
+        seen.add(d.id);
+        out.push(d);
+      }
+    }
+    return out;
+  }
+
+  function getPrimaryReport() {
+    if (!reportA) return null;
+    if (isComplementarySuiteMode() && (reportA.config?.mode || '').toLowerCase() === 'gauntlet') {
+      return reportB;
+    }
+    return reportA;
+  }
+
+  function getStressReport() {
+    if (!reportA) return null;
+    if (isComplementarySuiteMode()) {
+      return (reportB.config?.mode || '').toLowerCase() === 'gauntlet' ? reportB : reportA;
+    }
+    return (reportA.config?.mode || '').toLowerCase() === 'gauntlet' ? reportA : null;
+  }
+
+  function loadJsonText(text, slot) {
+    try {
+      const parsed = normalizeReport(JSON.parse(text));
+      if (!parsed || !Array.isArray(parsed.scenarios)) {
+        return;
+      }
+      if (slot === 'B') reportB = parsed;
+      else reportA = parsed;
+      render();
+    } catch (_) {}
+  }
+
+  function bindFile(inputId, slot) {
+    $(inputId).addEventListener('change', (ev) => {
+      const file = ev.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => loadJsonText(reader.result, slot);
+      reader.readAsText(file);
+    });
+  }
+  bindFile('fileA', 'A');
+  bindFile('fileB', 'B');
+
+  $('clearBBtn').addEventListener('click', () => {
+    reportB = null;
+    render();
+  });
+
+  $('pasteBtn').addEventListener('click', async () => {
+    let text = '';
+    try {
+      text = await navigator.clipboard.readText();
+    } catch (_) {}
+    if (!text) {
+      text = window.prompt('Вставьте JSON отчёта bench_report:') || '';
+    }
+    if (text.trim()) {
+      loadJsonText(text, reportA ? 'B' : 'A');
+    }
+  });
+
+  document.body.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    $('emptyDrop').classList.add('drag');
+  });
+  document.body.addEventListener('dragleave', () => $('emptyDrop').classList.remove('drag'));
+  document.body.addEventListener('drop', (e) => {
+    e.preventDefault();
+    $('emptyDrop').classList.remove('drag');
+    const files = Array.from(e.dataTransfer.files || []);
+    files.slice(0, 2).forEach((f, idx) => {
+      const r = new FileReader();
+      r.onload = () => loadJsonText(r.result, idx === 0 ? 'A' : 'B');
+      r.readAsText(f);
+    });
+  });
+
+  $('scenarioSelect').addEventListener('change', () => {
+    $('scenarioSelect').dataset.userChanged = '1';
+    drawTimeline();
+    drawStabilityChart();
+  });
+
+  function renderMeta() {
+    const primary = getPrimaryReport();
+    const stress = getStressReport();
+    const items = [];
+    if (primary) {
+      const p = primary.platform || {};
+      const totalMs = (primary.total_duration_ms || 0) + (stress && stress !== primary ? (stress.total_duration_ms || 0) : 0);
+      items.push(`<span class="pill"><span class="dot-a"></span><strong>Платформа:</strong> ${escapeHtml(p.device_label || p.os)} · ${escapeHtml(p.arch)} · ${p.cpu_cores || '?'} ядер · ${p.worker_threads || '?'} Tokio</span>`);
+      items.push(`<span class="pill"><strong>Ядро:</strong> v${escapeHtml(primary.engine_version)} · schema v${primary.schema_version || 3}</span>`);
+      items.push(`<span class="pill"><strong>Профиль:</strong> ${escapeHtml(primary.config?.mode || 'quick')}${stress && stress !== primary ? ' + ' + escapeHtml(stress.config?.mode) : ''} · ${(totalMs / 1000).toFixed(1)} с</span>`);
+      items.push(`<span class="pill"><strong>RTT стенда:</strong> ${primary.config?.inject_rtt_ms ?? 0} мс</span>`);
+      if (primary.hardware_offline_verified || stress?.hardware_offline_verified) {
+        items.push(`<span class="pill"><span class="dot-ok"></span><strong>Offline проверен</strong></span>`);
+      }
+    }
+    if (reportB && !isComplementarySuiteMode()) {
+      const p = reportB.platform || {};
+      items.push(`<span class="pill"><span class="dot-b"></span><strong>B:</strong> ${escapeHtml(p.device_label || p.os)} · ${escapeHtml(p.arch)} · ${p.worker_threads || '?'} thr</span>`);
+    }
+    $('metaStrip').innerHTML = items.join('');
+    $('clearBBtn').classList.toggle('hidden', !reportB);
+  }
+
+  function computeScoreComponents(rep) {
+    const s = rep.summary || {};
+    const micro0 = (rep.micro_results || [])[0];
+    const throughputPts = Math.min(450, (s.sustained_mbps || 0) * 0.85);
+    const chatPts = Math.min(220, (s.chat_rps || 0) * 0.15);
+    const latencyPts = (s.p99_ms || 0) > 0 ? 160.0 / (1.0 + s.p99_ms * 0.05) : 100.0;
+    const stabilityPts = Math.max(0, Math.min(110, (s.throttling_ratio || 0) * 100.0));
+    const microPts = micro0 ? Math.min(120, (micro0.throughput_mbps || 0) / 150.0) : 0;
+    const total = Math.round(throughputPts + chatPts + latencyPts + stabilityPts + microPts);
+    return {
+      total,
+      reported: Math.round(s.score || total),
+      pillars: [
+        { name: 'Устойчивый медиапоток', pts: throughputPts, max: 450, color: '#00f5d4', note: `${fmt(s.sustained_mbps, 1)} Mbps` },
+        { name: 'Пропускная способность Chat RPC', pts: chatPts, max: 220, color: '#00ff87', note: `${fmt(s.chat_rps, 0)} rps` },
+        { name: 'Хвостовая задержка p99', pts: latencyPts, max: 160, color: '#b388ff', note: `${fmt(s.p99_ms, 2)} мс` },
+        { name: 'Стабильность под нагрузкой', pts: stabilityPts, max: 110, color: '#ffa000', note: `${fmt((s.throttling_ratio || 0) * 100, 0)}%` },
+        { name: 'Криптоядро AES-256-CTR', pts: microPts, max: 120, color: '#00f5d4', note: micro0 ? `${fmt(micro0.throughput_mbps, 0)} Mbps` : 'нет' }
+      ]
+    };
+  }
+
+  function renderHeroAndKpis() {
+    const primary = getPrimaryReport();
+    const stress = getStressReport();
+    const a = primary.summary || {};
+    const comp = computeScoreComponents(primary);
+    const score = comp.reported;
+
+    const circ = 2 * Math.PI * 52;
+    const ratio = Math.max(0, Math.min(1, score / 1060));
+    const arc = $('gaugeArc');
+    arc.setAttribute('stroke-dasharray', circ.toFixed(2));
+    arc.setAttribute('stroke-dashoffset', (circ * (1 - ratio)).toFixed(2));
+
+    $('heroScoreVal').textContent = String(score);
+    let tier = 'БАЗОВЫЙ';
+    let tierColor = '#ffa000';
+    if (score >= 950) { tier = 'ЭТАЛОННЫЙ · TIER S'; tierColor = '#00f5d4'; }
+    else if (score >= 820) { tier = 'ВЫСОКИЙ · TIER A'; tierColor = '#00ff87'; }
+    else if (score >= 650) { tier = 'РАБОЧИЙ · TIER B'; tierColor = '#b388ff'; }
+    $('heroTier').textContent = tier;
+    $('heroTier').style.color = tierColor;
+
+    const diags = getUnifiedDiagnostics();
+    const passCount = diags.filter((d) => d.severity === 'pass').length;
+    const failCount = diags.filter((d) => d.severity === 'fail').length;
+    const warnCount = diags.filter((d) => d.severity === 'warn').length;
+
+    const verdictLines = [];
+    verdictLines.push(`Расчётный суммарный индекс: ${comp.total} / 1060`);
+    if (stress && stress !== primary) {
+      verdictLines.push(`Стресс-прогон Gauntlet: ${Math.round(stress.summary?.score || 0)} баллов`);
+    }
+    if (diags.length > 0) {
+      verdictLines.push(`Аудит: ${passCount}/${diags.length} PASS · ${warnCount} WARN · ${failCount} FAIL`);
+    }
+    if (reportB && !isComplementarySuiteMode()) {
+      verdictLines.push(`Сравнение B: ${Math.round(reportB.summary?.score || 0)} баллов`);
+    }
+    $('heroVerdictSub').innerHTML = verdictLines.map(escapeHtml).join('<br/>');
+    $('scoreFormulaNote').textContent = 'Максимум шкалы 1060 · поток 450 + чат 220 + задержка 160 + стабильность 110 + крипто 120';
+
+    $('pillarBreakdown').innerHTML = comp.pillars.map((p) => {
+      const pct = Math.max(0, Math.min(100, (p.pts / p.max) * 100));
+      return `
+        <div class="pillar-row">
+          <div class="pillar-name">${escapeHtml(p.name)}</div>
+          <div class="pillar-track"><div class="pillar-fill" style="width:${pct.toFixed(1)}%;background:${p.color}"></div></div>
+          <div class="pillar-val"><strong>${p.pts.toFixed(1)}</strong> / ${p.max} · ${escapeHtml(p.note)}</div>
+        </div>
+      `;
+    }).join('');
+
+    const stressSummary = stress?.summary || a;
+    const primaryErrors = a.total_errors || 0;
+    const zombies = Math.max(a.zombie_sockets_total || 0, stressSummary.zombie_sockets_total || 0);
+    const maxRss = Math.max(a.peak_rss_mb || 0, stressSummary.peak_rss_mb || 0);
+    const maxDeltaRss = Math.max(a.max_rss_delta_mb || 0, stressSummary.max_rss_delta_mb || 0);
+    const ttr = stressSummary.recovery_ttr_ms || a.recovery_ttr_ms || 0;
+    const offlineWu = stressSummary.offline_wakeups_per_sec || a.offline_wakeups_per_sec || 0;
+    const offlineBlocked = getUnifiedScenarios().find((s) => s.id === 'offline_battery')?.pool_hits || 0;
+
+    const kpis = [
+      { label: 'Медиапоток', val: `${fmt(a.sustained_mbps, 1)} Mbps`, sub: `Пик ${fmt(a.peak_mbps, 1)} Mbps` },
+      { label: 'Чат RPC', val: `${fmt(a.chat_rps, 0)} rps`, sub: `Медиана p50 ${fmt(a.p50_ms, 2)} мс` },
+      { label: 'Хвост p99', val: `${fmt(a.p99_ms, 2)} мс`, sub: `p95 ${fmt(a.p95_ms, 2)} мс` },
+      { label: 'CPU на 1 МБ', val: `${fmt(a.cpu_ms_per_mb, 2)} мс`, sub: `Ср. загрузка ${fmt(a.avg_engine_cpu_pct, 1)}%` },
+      { label: 'Память и утечки', val: `${fmt(maxRss, 1)} МБ`, sub: `+${fmt(maxDeltaRss, 1)} МБ · зомби ${zombies}` },
+      { label: 'Отказы и выход', val: `${fmt(ttr, 1)} мс`, sub: `${fmt(offlineWu, 1)} wu/с · отбито ${offlineBlocked} · сбои ${primaryErrors}` }
+    ];
+
+    $('kpiGrid').innerHTML = kpis.map((k) => `
+      <div class="kpi-cell">
+        <div class="kpi-label">${escapeHtml(k.label)}</div>
+        <div class="kpi-val">${escapeHtml(k.val)}</div>
+        <div class="kpi-sub">${escapeHtml(k.sub)}</div>
+      </div>
+    `).join('');
+  }
+
+  function renderAndroidPower() {
+    const pwr = reportA?.android_power || reportB?.android_power;
+    if (!pwr) {
+      $('androidPowerPanel').classList.add('hidden');
+      return;
+    }
+    $('androidPowerPanel').classList.remove('hidden');
+    $('powerModeTag').textContent = pwr.is_charging ? 'USB · оценка по CPU' : 'Батарея · аппаратный датчик и CPU';
+    const items = [
+      { label: 'На 100 МБ', val: `${fmt(pwr.mah_per_100mb, 2)} mAh`, sub: `${fmt(pwr.mwh_per_100mb, 1)} mWh / 100MB` },
+      { label: 'Ток разряда', val: `${fmt(pwr.avg_ma, 0)} mA`, sub: `База ${fmt(pwr.baseline_ma, 0)} mA` },
+      { label: 'Температура', val: `${fmt(pwr.temp_start_c, 1)} -> ${fmt(pwr.temp_end_c, 1)} C`, sub: `Статус ${pwr.thermal_status_start} -> ${pwr.thermal_status_end}` },
+      { label: 'Аппаратный расход', val: `${fmt(pwr.delta_mah, 2)} mAh`, sub: `Источник ${escapeHtml(pwr.drain_source || 'coulomb')}` }
+    ];
+    $('powerKpi').innerHTML = items.map((c) => `
+      <div class="kpi-cell">
+        <div class="kpi-label">${escapeHtml(c.label)}</div>
+        <div class="kpi-val">${escapeHtml(c.val)}</div>
+        <div class="kpi-sub">${escapeHtml(c.sub)}</div>
+      </div>
+    `).join('');
+  }
+
+  function renderDiagnostics() {
+    const diags = getUnifiedDiagnostics();
+    $('diagPanel').classList.toggle('hidden', diags.length === 0);
+    if (!diags.length) return;
+    const fails = diags.filter((d) => d.severity === 'fail').length;
+    const warns = diags.filter((d) => d.severity === 'warn').length;
+    const passes = diags.filter((d) => d.severity === 'pass').length;
+    $('diagSummaryNote').textContent = `${passes} PASS · ${warns} WARN · ${fails} FAIL`;
+    $('diagList').innerHTML = diags.map((d) => {
+      const sev = d.severity === 'fail' ? 'sev-fail' : (d.severity === 'warn' ? 'sev-warn' : 'sev-pass');
+      const label = d.severity === 'fail' ? 'FAIL' : (d.severity === 'warn' ? 'WARN' : 'PASS');
+      return `<div class="diag-row ${sev}">
+        <div class="diag-top">
+          <span class="diag-title">${escapeHtml(d.title)}</span>
+          <span class="diag-status ${sev}">${label}</span>
+        </div>
+        <div class="diag-detail">${escapeHtml(d.detail)}</div>
+      </div>`;
+    }).join('');
+  }
+
+  function populateScenarioSelect() {
+    const sel = $('scenarioSelect');
+    const prev = sel.value;
+    const list = getUnifiedScenarios().filter((s) => (s.timeseries || []).length > 0);
+    sel.innerHTML = list.map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.label)} · ${s.timeseries.length} тчк</option>`).join('');
+    if (sel.dataset.userChanged === '1' && prev && list.some((s) => s.id === prev)) {
+      sel.value = prev;
+    } else {
+      const pref =
+        list.find((s) => s.id === 'mixed_stampede' && s.timeseries.length >= 8) ||
+        list.find((s) => s.id === 'dirty_cellular' && s.timeseries.length >= 8) ||
+        list.find((s) => s.timeseries.length >= 8 && s.throughput_mbps > 0) ||
+        list.slice().sort((a, b) => (b.timeseries?.length || 0) - (a.timeseries?.length || 0))[0];
+      if (pref) sel.value = pref.id;
+    }
+  }
+
+  function setupCanvas(canvas) {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(340, rect.width || 560);
+    const h = Math.max(200, rect.height || 248);
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, w, h };
+  }
+
+  function drawTimeline() {
+    const id = $('scenarioSelect').value;
+    const all = getUnifiedScenarios();
+    const scA = all.find((s) => s.id === id);
+    const scB = (!isComplementarySuiteMode() && reportB) ? (reportB.scenarios || []).find((s) => s.id === id) : null;
+    const { ctx, w, h } = setupCanvas($('timelineChart'));
+    ctx.clearRect(0, 0, w, h);
+
+    const pad = { l: 50, r: 46, t: 18, b: 30 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+    const ptsA = scA ? (scA.timeseries || []) : [];
+    const ptsB = scB ? (scB.timeseries || []) : [];
+
+    if (!ptsA.length && !ptsB.length) {
+      ctx.fillStyle = '#888894';
+      ctx.font = '11px ui-monospace, Consolas, monospace';
+      ctx.fillText('Нет точек таймлайна для выбранного сценария', pad.l, pad.t + 30);
+      return;
+    }
+
+    const maxT = Math.max(
+      ptsA.length ? ptsA[ptsA.length - 1].t_ms : 1,
+      ptsB.length ? ptsB[ptsB.length - 1].t_ms : 1,
+      100
+    );
+    const maxMbps = Math.max(10, ...ptsA.map((p) => p.mbps), ...ptsB.map((p) => p.mbps)) * 1.15;
+    const maxCpu = Math.max(50, ...ptsA.map((p) => p.cpu_pct), ...ptsB.map((p) => p.cpu_pct)) * 1.1;
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+    ctx.fillStyle = '#888894';
+    ctx.font = '10.5px ui-monospace, Consolas, monospace';
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.t + (ph * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, y);
+      ctx.lineTo(pad.l + pw, y);
+      ctx.stroke();
+      const val = maxMbps * (1 - i / 4);
+      ctx.textAlign = 'right';
+      ctx.fillText(val.toFixed(0), pad.l - 7, y + 4);
+      const cpuVal = maxCpu * (1 - i / 4);
+      ctx.textAlign = 'left';
+      ctx.fillText(cpuVal.toFixed(0) + '%', pad.l + pw + 7, y + 4);
+    }
+
+    function plotAreaAndLine(pts, valFn, maxY, color, fillRgba, dashed) {
+      if (!pts.length) return;
+      ctx.save();
+      if (fillRgba) {
+        ctx.beginPath();
+        pts.forEach((p, idx) => {
+          const x = pad.l + (p.t_ms / maxT) * pw;
+          const y = pad.t + ph - (valFn(p) / maxY) * ph;
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.lineTo(pad.l + (pts[pts.length - 1].t_ms / maxT) * pw, pad.t + ph);
+        ctx.lineTo(pad.l + (pts[0].t_ms / maxT) * pw, pad.t + ph);
+        ctx.closePath();
+        ctx.fillStyle = fillRgba;
+        ctx.fill();
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = dashed ? 1.5 : 2.1;
+      if (dashed) ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      pts.forEach((p, idx) => {
+        const x = pad.l + (p.t_ms / maxT) * pw;
+        const y = pad.t + ph - (valFn(p) / maxY) * ph;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    plotAreaAndLine(ptsA, (p) => p.mbps, maxMbps, '#00f5d4', 'rgba(0, 245, 212, 0.08)', false);
+    plotAreaAndLine(ptsA, (p) => p.cpu_pct, maxCpu, '#b388ff', null, true);
+    if (ptsB.length) {
+      plotAreaAndLine(ptsB, (p) => p.mbps, maxMbps, '#ffa000', null, false);
+      plotAreaAndLine(ptsB, (p) => p.cpu_pct, maxCpu, 'rgba(255, 160, 0, 0.55)', null, true);
+    }
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#888894';
+    ctx.fillText('0 с', pad.l, h - 8);
+    ctx.fillStyle = '#00f5d4';
+    ctx.fillText('Поток Mbps', pad.l + 44, h - 8);
+    ctx.fillStyle = '#b388ff';
+    ctx.fillText('CPU% ядра', pad.l + 132, h - 8);
+    if (ptsB.length) {
+      ctx.fillStyle = '#ffa000';
+      ctx.fillText('B Mbps / CPU%', pad.l + 224, h - 8);
+    }
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#888894';
+    ctx.fillText((maxT / 1000).toFixed(1) + ' с', pad.l + pw, h - 8);
+    ctx.textAlign = 'left';
+  }
+
+  function drawStabilityChart() {
+    const all = getUnifiedScenarios();
+    const id = $('scenarioSelect').value;
+    let sc = all.find((s) => s.id === id);
+    if (!sc || (sc.timeseries || []).length < 4) {
+      sc = all.slice().sort((a, b) => (b.timeseries?.length || 0) - (a.timeseries?.length || 0))[0];
+    }
+    const { ctx, w, h } = setupCanvas($('stabilityChart'));
+    ctx.clearRect(0, 0, w, h);
+
+    const pts = sc ? (sc.timeseries || []) : [];
+    $('stormNote').textContent = sc ? `${sc.label} · ${pts.length} замеров` : 'нет данных';
+    const pad = { l: 50, r: 52, t: 18, b: 30 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+
+    if (pts.length < 2) {
+      ctx.fillStyle = '#888894';
+      ctx.font = '11px ui-monospace, Consolas, monospace';
+      ctx.fillText('Недостаточно временных точек для профиля стабильности', pad.l, pad.t + 30);
+      return;
+    }
+
+    const maxT = Math.max(100, pts[pts.length - 1].t_ms);
+    const maxP99 = Math.max(5, ...pts.map((p) => p.p99_ms || 0)) * 1.18;
+    const maxRss = Math.max(16, ...pts.map((p) => p.rss_mb || 0)) * 1.25;
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+    ctx.fillStyle = '#888894';
+    ctx.font = '10.5px ui-monospace, Consolas, monospace';
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.t + (ph * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, y);
+      ctx.lineTo(pad.l + pw, y);
+      ctx.stroke();
+      ctx.textAlign = 'right';
+      ctx.fillText((maxP99 * (1 - i / 4)).toFixed(1), pad.l - 7, y + 4);
+      ctx.textAlign = 'left';
+      ctx.fillText((maxRss * (1 - i / 4)).toFixed(1) + 'M', pad.l + pw + 7, y + 4);
+    }
+
+    function trace(valFn, maxY, color, dashed) {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = dashed ? 1.5 : 2.0;
+      if (dashed) ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      pts.forEach((p, idx) => {
+        const x = pad.l + (p.t_ms / maxT) * pw;
+        const y = pad.t + ph - (Math.max(0, valFn(p)) / maxY) * ph;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    trace((p) => p.p99_ms || 0, maxP99, '#ffa000', false);
+    trace((p) => p.rss_mb || 0, maxRss, '#00ff87', true);
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#888894';
+    ctx.fillText('0 с', pad.l, h - 8);
+    ctx.fillStyle = '#ffa000';
+    ctx.fillText('p99 мс', pad.l + 44, h - 8);
+    ctx.fillStyle = '#00ff87';
+    ctx.fillText('RSS МБ пунктир', pad.l + 104, h - 8);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#888894';
+    ctx.fillText((maxT / 1000).toFixed(1) + ' с', pad.l + pw, h - 8);
+    ctx.textAlign = 'left';
+  }
+
+  function drawLatency() {
+    const list = getUnifiedScenarios().filter((s) => s.latency_p99_ms > 0);
+    const { ctx, w, h } = setupCanvas($('latencyChart'));
+    ctx.clearRect(0, 0, w, h);
+    const pad = { l: 170, r: 96, t: 14, b: 28 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+
+    if (!list.length) return;
+    const maxVal = Math.max(1, ...list.map((s) => s.latency_p99_ms));
+    const mapX = (ms) => pad.l + (Math.sqrt(Math.max(0, ms)) / Math.sqrt(maxVal)) * pw;
+
+    ctx.font = '10.5px ui-monospace, Consolas, monospace';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
+    const ticks = [0, maxVal * 0.1, maxVal * 0.4, maxVal];
+    ticks.forEach((tv) => {
+      const x = mapX(tv);
+      ctx.beginPath();
+      ctx.moveTo(x, pad.t);
+      ctx.lineTo(x, pad.t + ph);
+      ctx.stroke();
+      ctx.fillStyle = '#888894';
+      ctx.textAlign = 'center';
+      ctx.fillText(tv < 10 ? tv.toFixed(1) : tv.toFixed(0), x, pad.t + ph + 14);
+    });
+
+    const rowH = ph / list.length;
+    list.forEach((s, i) => {
+      const cy = pad.t + i * rowH + rowH / 2;
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'right';
+      const lbl = s.label.length > 26 ? s.label.slice(0, 25) + '…' : s.label;
+      ctx.fillText(lbl, pad.l - 10, cy + 3.5);
+
+      const x50 = mapX(s.latency_p50_ms);
+      const x99 = mapX(s.latency_p99_ms);
+
+      ctx.strokeStyle = '#222226';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, cy);
+      ctx.lineTo(pad.l + pw, cy);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#b388ff';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(x50, cy);
+      ctx.lineTo(x99, cy);
+      ctx.stroke();
+
+      ctx.fillStyle = '#00f5d4';
+      ctx.beginPath();
+      ctx.arc(x50, cy, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffa000';
+      ctx.beginPath();
+      ctx.arc(x99, cy, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#888894';
+      ctx.textAlign = 'left';
+      ctx.fillText(`${fmt(s.latency_p50_ms, 1)} / ${fmt(s.latency_p99_ms, 1)}`, pad.l + pw + 8, cy + 3.5);
+    });
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#00f5d4';
+    ctx.fillText('p50', pad.l, h - 2);
+    ctx.fillStyle = '#ffa000';
+    ctx.fillText('p99 мс', pad.l + 32, h - 2);
+  }
+
+  function drawScenarioBars() {
+    const list = getUnifiedScenarios().filter((s) => s.throughput_mbps >= 0.05);
+    const { ctx, w, h } = setupCanvas($('scenarioBarChart'));
+    ctx.clearRect(0, 0, w, h);
+    const pad = { l: 170, r: 108, t: 14, b: 24 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+
+    if (!list.length) return;
+    const maxLogM = Math.max(1, ...list.map((s) => Math.log10(1 + s.throughput_mbps)));
+    const maxLogC = Math.max(1, ...list.map((s) => Math.log10(1 + s.cpu_ms_per_mb)));
+    const rowH = ph / list.length;
+    const barH = Math.min(8, Math.max(4, (rowH - 8) / 2));
+
+    ctx.font = '10.5px ui-monospace, Consolas, monospace';
+    list.forEach((s, i) => {
+      const y0 = pad.t + i * rowH + (rowH - barH * 2 - 2) / 2;
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'right';
+      const lbl = s.label.length > 26 ? s.label.slice(0, 25) + '…' : s.label;
+      ctx.fillText(lbl, pad.l - 10, y0 + barH + 2);
+
+      const wM = (Math.log10(1 + s.throughput_mbps) / maxLogM) * pw;
+      const wC = (Math.log10(1 + s.cpu_ms_per_mb) / maxLogC) * pw;
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+      ctx.fillRect(pad.l, y0, pw, barH);
+      ctx.fillRect(pad.l, y0 + barH + 2, pw, barH);
+
+      ctx.fillStyle = '#00f5d4';
+      ctx.fillRect(pad.l, y0, Math.max(2, wM), barH);
+      ctx.fillStyle = '#ffa000';
+      ctx.fillRect(pad.l, y0 + barH + 2, s.cpu_ms_per_mb > 0 ? Math.max(2, wC) : 0, barH);
+
+      ctx.fillStyle = '#888894';
+      ctx.textAlign = 'left';
+      const mbpsStr = s.throughput_mbps >= 10 ? fmt(s.throughput_mbps, 0) : fmt(s.throughput_mbps, 1);
+      ctx.fillText(`${mbpsStr}M · ${fmt(s.cpu_ms_per_mb, 1)}ms`, pad.l + pw + 8, y0 + barH + 2);
+    });
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#00f5d4';
+    ctx.fillText('Пропускная способность Mbps', pad.l, h - 4);
+    ctx.fillStyle = '#ffa000';
+    ctx.fillText('CPU мс/МБ', pad.l + 196, h - 4);
+  }
+
+  function drawMicroChart() {
+    const primary = getPrimaryReport();
+    const list = primary?.micro_results || [];
+    const { ctx, w, h } = setupCanvas($('microChart'));
+    ctx.clearRect(0, 0, w, h);
+    const pad = { l: 218, r: 92, t: 14, b: 24 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+
+    if (!list.length) {
+      ctx.fillStyle = '#888894';
+      ctx.font = '11px ui-monospace, Consolas, monospace';
+      ctx.fillText('Микробенчмарки отключены', pad.l, pad.t + 30);
+      return;
+    }
+
+    const maxOps = Math.max(1, ...list.map((m) => m.ops_per_sec));
+    const rowH = ph / list.length;
+    const barH = Math.min(13, Math.max(7, rowH - 12));
+
+    ctx.font = '10.5px ui-monospace, Consolas, monospace';
+    list.forEach((m, i) => {
+      const y = pad.t + i * rowH + (rowH - barH) / 2;
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'right';
+      const lbl = m.name.length > 34 ? m.name.slice(0, 33) + '…' : m.name;
+      ctx.fillText(lbl, pad.l - 10, y + barH / 2 + 3.5);
+
+      const logNorm = Math.log10(Math.max(10, m.ops_per_sec)) / Math.log10(Math.max(100, maxOps));
+      const bw = Math.max(4, logNorm * pw);
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+      ctx.fillRect(pad.l, y, pw, barH);
+      ctx.fillStyle = m.category === 'crypto' || m.category === 'tls' ? '#00f5d4' : '#00ff87';
+      ctx.fillRect(pad.l, y, bw, barH);
+
+      ctx.fillStyle = '#888894';
+      ctx.textAlign = 'left';
+      const rightTxt = m.throughput_mbps > 0
+        ? `${fmt(m.throughput_mbps, 0)} Mbps`
+        : `${fmt(m.ns_per_op, 0)} ns/op`;
+      ctx.fillText(rightTxt, pad.l + pw + 8, y + barH / 2 + 3.5);
+    });
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#888894';
+    ctx.fillText('Шкала ops/s логарифмическая', pad.l, h - 4);
+  }
+
+  function drawHeadroomChart() {
+    const diags = getUnifiedDiagnostics().filter((d) => d.threshold > 0);
+    const { ctx, w, h } = setupCanvas($('headroomChart'));
+    ctx.clearRect(0, 0, w, h);
+    const pad = { l: 190, r: 86, t: 14, b: 24 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+
+    if (!diags.length) {
+      ctx.fillStyle = '#888894';
+      ctx.font = '11px ui-monospace, Consolas, monospace';
+      ctx.fillText('Нет диагностик порогов в текущем профиле', pad.l, pad.t + 30);
+      return;
+    }
+
+    const rowH = ph / diags.length;
+    const barH = Math.min(11, Math.max(6, rowH - 12));
+    ctx.font = '10.5px ui-monospace, Consolas, monospace';
+
+    diags.forEach((d, i) => {
+      const y = pad.t + i * rowH + (rowH - barH) / 2;
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'right';
+      const lbl = d.title.length > 28 ? d.title.slice(0, 27) + '…' : d.title;
+      ctx.fillText(lbl, pad.l - 10, y + barH / 2 + 3.5);
+
+      const isHigherBetter = d.id === 'thermal_stability';
+      const norm = isHigherBetter
+        ? Math.min(1, d.metric_value / 100.0)
+        : Math.min(1, d.metric_value / Math.max(0.01, d.threshold));
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+      ctx.fillRect(pad.l, y, pw, barH);
+
+      const fillColor = d.severity === 'fail' ? '#ff1744' : (d.severity === 'warn' ? '#ffa000' : '#00ff87');
+      ctx.fillStyle = fillColor;
+      ctx.fillRect(pad.l, y, Math.max(3, norm * pw), barH);
+
+      const threshX = pad.l + (isHigherBetter ? (d.threshold / 100.0) * pw : pw);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.42)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(threshX, y - 2);
+      ctx.lineTo(threshX, y + barH + 2);
+      ctx.stroke();
+
+      ctx.fillStyle = '#888894';
+      ctx.textAlign = 'left';
+      ctx.fillText(`${fmt(d.metric_value, d.metric_value < 10 ? 2 : 0)} / ${fmt(d.threshold, 0)}`, pad.l + pw + 8, y + barH / 2 + 3.5);
+    });
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#888894';
+    ctx.fillText('Линия = порог допуска · зелёный = в норме', pad.l, h - 4);
+  }
+
+  function renderAb() {
+    const primary = getPrimaryReport();
+    const list = primary?.ab_comparisons || [];
+    $('abPanel').classList.toggle('hidden', list.length === 0);
+    if (!list.length) return;
+
+    function deltaClass(val, higherBetter) {
+      if (Math.abs(val) < 1.5) return 'delta-flat';
+      const good = higherBetter ? val > 0 : val < 0;
+      return good ? 'delta-pos' : 'delta-warn';
+    }
+    function signFmt(val) {
+      return (val > 0 ? '+' : '') + val.toFixed(1) + '%';
+    }
+
+    $('abList').innerHTML = list.map((ab) => `
+      <div class="ab-row">
+        <div class="ab-title">${escapeHtml(ab.title)}</div>
+        <div class="ab-metrics-grid">
+          <div>
+            <div class="ab-metric-label">Скорость</div>
+            <div class="ab-metric-val ${deltaClass(ab.speed_delta_pct, true)}">${signFmt(ab.speed_delta_pct)}</div>
+          </div>
+          <div>
+            <div class="ab-metric-label">Задержка p99</div>
+            <div class="ab-metric-val ${deltaClass(ab.p99_delta_pct, false)}">${signFmt(ab.p99_delta_pct)}</div>
+          </div>
+          <div>
+            <div class="ab-metric-label">CPU на МБ</div>
+            <div class="ab-metric-val ${deltaClass(ab.cpu_per_mb_delta_pct, false)}">${signFmt(ab.cpu_per_mb_delta_pct)}</div>
+          </div>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  function renderTables() {
+    const scenarios = getUnifiedScenarios();
+    const bMap = (!isComplementarySuiteMode() && reportB)
+      ? new Map((reportB.scenarios || []).map((s) => [s.id, s]))
+      : new Map();
+
+    const rows = scenarios.map((s) => {
+      const sb = bMap.get(s.id);
+      const speedB = sb ? ` <span class="group-note">/ ${fmt(sb.throughput_mbps, 1)}</span>` : '';
+      const cpuB = sb ? ` <span class="group-note">/ ${fmt(sb.cpu_ms_per_mb, 2)}</span>` : '';
+      const isStress = String(s._suite || '').toLowerCase() === 'gauntlet';
+      const suiteBadge = isComplementarySuiteMode()
+        ? `<span class="suite-tag ${isStress ? 'stress' : ''}">${isStress ? 'STRESS' : 'FULL'}</span>`
+        : '';
+      const hitTotal = (s.pool_hits || 0) + (s.pool_misses || 0);
+      const hitPct = hitTotal > 0 ? `${((s.pool_hits / hitTotal) * 100).toFixed(0)}%` : '-';
+      const isFaultScenario = isStress || s.id === 'chaos_recovery';
+      const errCls = s.errors > 0 && !isFaultScenario ? 'delta-warn' : '';
+      return `<tr>
+        <td>${suiteBadge}<strong>${escapeHtml(s.label)}</strong><div class="group-note">${escapeHtml(s.transport)} · ${escapeHtml(s.uplink)}</div></td>
+        <td class="num">${fmt(s.throughput_mbps, 1)} Mbps${speedB}</td>
+        <td class="num">${fmt(s.rps, 0)}</td>
+        <td class="num">${fmt(s.latency_p50_ms, 2)}</td>
+        <td class="num">${fmt(s.latency_p99_ms, 2)}</td>
+        <td class="num">${fmt(s.engine_cpu_pct, 1)}%</td>
+        <td class="num">${fmt(s.cpu_ms_per_mb, 2)}${cpuB}</td>
+        <td class="num">${hitPct}</td>
+        <td class="num">${s.wakeups} · ${fmt(s.wakeup_rate_per_sec || 0, 1)}/с</td>
+        <td class="num">+${fmt(s.rss_delta_mb || 0, 1)} · ${s.active_tasks_leaked || 0}</td>
+        <td class="num ${errCls}">${s.errors}</td>
+      </tr>`;
+    }).join('');
+
+    $('scenariosTable').innerHTML = `
+      <thead><tr>
+        <th>Сценарий</th><th class="num">Поток</th><th class="num">RPS</th>
+        <th class="num">p50 мс</th><th class="num">p99 мс</th><th class="num">CPU%</th>
+        <th class="num">CPU мс/МБ</th><th class="num">Пул</th><th class="num">Wakeups</th>
+        <th class="num">dRSS · Зомби</th><th class="num">События</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>`;
+
+    const primary = getPrimaryReport();
+    const micro = primary?.micro_results || [];
+    $('microPanel').classList.toggle('hidden', micro.length === 0);
+    if (micro.length) {
+      $('microTable').innerHTML = `
+        <thead><tr>
+          <th>Операция</th><th>Модуль</th><th class="num">Итераций</th><th class="num">Среднее нс/оп</th>
+          <th class="num">p50 нс</th><th class="num">p99 нс</th><th class="num">Поток</th><th class="num">Операций/с</th>
+        </tr></thead>
+        <tbody>${micro.map((m) => `<tr>
+          <td><strong>${escapeHtml(m.name)}</strong></td>
+          <td class="group-note">${escapeHtml(m.category)}</td>
+          <td class="num">${m.iters}</td>
+          <td class="num">${fmt(m.ns_per_op, 1)}</td>
+          <td class="num">${fmt(m.p50_ns, 1)}</td>
+          <td class="num">${fmt(m.p99_ns, 1)}</td>
+          <td class="num">${m.throughput_mbps > 0 ? fmt(m.throughput_mbps, 1) + ' Mbps' : '-'}</td>
+          <td class="num">${fmt(m.ops_per_sec, 0)}</td>
+        </tr>`).join('')}</tbody>`;
+    }
+
+    const live = primary?.live_probes || [];
+    $('livePanel').classList.toggle('hidden', live.length === 0);
+    if (live.length) {
+      $('liveTable').innerHTML = `
+        <thead><tr>
+          <th>Домен</th><th>Статус</th><th class="num">RTT</th><th class="num">Джиттер</th><th>Colo</th><th>Этап или ошибка</th>
+        </tr></thead>
+        <tbody>${live.map((p) => `<tr>
+          <td class="group-note">${escapeHtml(p.domain)} · ${p.success_count ?? (p.alive ? 1 : 0)}/${p.sample_count ?? 1}</td>
+          <td class="${p.alive ? 'delta-pos' : 'delta-neg'}">${p.alive ? 'ALIVE' : 'FAIL'}</td>
+          <td class="num">${p.rtt_ms} мс</td>
+          <td class="num">${p.jitter_ms || 0} мс</td>
+          <td class="group-note">${escapeHtml(p.colo)}</td>
+          <td class="group-note">${escapeHtml(p.alive ? p.stage : p.failure)}</td>
+        </tr>`).join('')}</tbody>`;
+    }
+  }
+
+  function render() {
+    const hasData = Boolean(reportA);
+    $('emptyDrop').classList.toggle('hidden', hasData);
+    $('dashboard').classList.toggle('hidden', !hasData);
+    if (!hasData) return;
+    renderMeta();
+    renderHeroAndKpis();
+    renderAndroidPower();
+    renderDiagnostics();
+    populateScenarioSelect();
+    drawTimeline();
+    drawStabilityChart();
+    drawLatency();
+    drawScenarioBars();
+    drawMicroChart();
+    drawHeadroomChart();
+    renderAb();
+    renderTables();
+  }
+
+  window.addEventListener('resize', () => {
+    if (reportA) {
+      drawTimeline();
+      drawStabilityChart();
+      drawLatency();
+      drawScenarioBars();
+      drawMicroChart();
+      drawHeadroomChart();
+    }
+  });
+
+  const embedded = document.getElementById('embedded-report');
+  if (embedded && embedded.textContent.trim()) {
+    loadJsonText(embedded.textContent, 'A');
+  }
+  const embeddedB = document.getElementById('embedded-report-b');
+  if (embeddedB && embeddedB.textContent.trim()) {
+    loadJsonText(embeddedB.textContent, 'B');
+  }
+})();
+</script>
+</body>
+</html>

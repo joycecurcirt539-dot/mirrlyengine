@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -69,7 +69,7 @@ async fn acquire_mobile_dial_permit(cancel: &CancellationToken) -> Result<Mobile
     }
 }
 
-fn order_cipher_suites_for_profile(
+pub(crate) fn order_cipher_suites_for_profile(
     suites: &[rustls::SupportedCipherSuite],
     fp: &str,
 ) -> Vec<rustls::SupportedCipherSuite> {
@@ -157,6 +157,7 @@ fn choose_tls13_record_pad(payload_len: usize) -> usize {
 struct PaddedTls13AeadAlgorithm {
     inner: &'static dyn rustls::crypto::cipher::Tls13AeadAlgorithm,
     ring_alg: &'static ring::aead::Algorithm,
+    force_padding: Option<bool>,
 }
 
 impl rustls::crypto::cipher::Tls13AeadAlgorithm for PaddedTls13AeadAlgorithm {
@@ -165,7 +166,10 @@ impl rustls::crypto::cipher::Tls13AeadAlgorithm for PaddedTls13AeadAlgorithm {
         key: rustls::crypto::cipher::AeadKey,
         iv: rustls::crypto::cipher::Iv,
     ) -> Box<dyn rustls::crypto::cipher::MessageEncrypter> {
-        if !is_tls_record_padding_enabled() {
+        let use_pad = self
+            .force_padding
+            .unwrap_or_else(is_tls_record_padding_enabled);
+        if !use_pad {
             return self.inner.encrypter(key, iv);
         }
         let unbound = ring::aead::UnboundKey::new(self.ring_alg, key.as_ref())
@@ -257,12 +261,14 @@ impl rustls::crypto::cipher::MessageEncrypter for PaddedTls13MessageEncrypter {
 fn wrap_padded_tls13_suite(
     base: rustls::SupportedCipherSuite,
     ring_alg: &'static ring::aead::Algorithm,
+    force_padding: Option<bool>,
 ) -> rustls::SupportedCipherSuite {
     let inner = base.tls13().expect("TLS 1.3 cipher suite");
     let aead_alg: &'static dyn rustls::crypto::cipher::Tls13AeadAlgorithm =
         Box::leak(Box::new(PaddedTls13AeadAlgorithm {
             inner: inner.aead_alg,
             ring_alg,
+            force_padding,
         }));
     let suite: &'static rustls::Tls13CipherSuite = Box::leak(Box::new(rustls::Tls13CipherSuite {
         common: rustls::CipherSuiteCommon {
@@ -283,21 +289,45 @@ static PADDED_TLS13_SUITES: Lazy<[rustls::SupportedCipherSuite; 3]> = Lazy::new(
         wrap_padded_tls13_suite(
             cipher_suite::TLS13_AES_256_GCM_SHA384,
             &ring::aead::AES_256_GCM,
+            None,
         ),
         wrap_padded_tls13_suite(
             cipher_suite::TLS13_AES_128_GCM_SHA256,
             &ring::aead::AES_128_GCM,
+            None,
         ),
         wrap_padded_tls13_suite(
             cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
             &ring::aead::CHACHA20_POLY1305,
+            None,
         ),
     ]
 });
 
-fn padded_ring_provider() -> rustls::crypto::CryptoProvider {
+#[cfg(feature = "bench-runner")]
+static FORCE_PADDED_TLS13_SUITES: Lazy<[rustls::SupportedCipherSuite; 3]> = Lazy::new(|| {
+    use rustls::crypto::ring::cipher_suite;
+    [
+        wrap_padded_tls13_suite(
+            cipher_suite::TLS13_AES_256_GCM_SHA384,
+            &ring::aead::AES_256_GCM,
+            Some(true),
+        ),
+        wrap_padded_tls13_suite(
+            cipher_suite::TLS13_AES_128_GCM_SHA256,
+            &ring::aead::AES_128_GCM,
+            Some(true),
+        ),
+        wrap_padded_tls13_suite(
+            cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            &ring::aead::CHACHA20_POLY1305,
+            Some(true),
+        ),
+    ]
+});
+
+fn provider_with_suites(padded: &[rustls::SupportedCipherSuite; 3]) -> rustls::crypto::CryptoProvider {
     let mut provider = rustls::crypto::ring::default_provider();
-    let padded = &*PADDED_TLS13_SUITES;
     provider.cipher_suites = provider
         .cipher_suites
         .into_iter()
@@ -311,11 +341,42 @@ fn padded_ring_provider() -> rustls::crypto::CryptoProvider {
     provider
 }
 
-pub fn build_tls_config_for_fingerprint(fp: &str) -> Arc<ClientConfig> {
+fn padded_ring_provider() -> rustls::crypto::CryptoProvider {
+    provider_with_suites(&PADDED_TLS13_SUITES)
+}
+
+#[cfg(feature = "bench-runner")]
+pub(crate) fn build_isolated_tls_config(
+    fp: &str,
+    root_store: RootCertStore,
+    padding_enabled: bool,
+) -> Arc<ClientConfig> {
+    let mut provider = if padding_enabled {
+        provider_with_suites(&FORCE_PADDED_TLS13_SUITES)
+    } else {
+        rustls::crypto::ring::default_provider()
+    };
+    provider.cipher_suites = order_cipher_suites_for_profile(&provider.cipher_suites, fp);
+
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("Safe TLS protocol versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.resumption = rustls::client::Resumption::in_memory_sessions(256);
+    Arc::new(cfg)
+}
+
+fn build_tls_config_for_fingerprint_alpn(fp: &str, alpn: Vec<Vec<u8>>, use_padding_provider: bool) -> Arc<ClientConfig> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let mut provider = padded_ring_provider();
+    let mut provider = if use_padding_provider {
+        padded_ring_provider()
+    } else {
+        rustls::crypto::ring::default_provider()
+    };
     provider.cipher_suites = order_cipher_suites_for_profile(&provider.cipher_suites, fp);
 
     let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
@@ -324,14 +385,16 @@ pub fn build_tls_config_for_fingerprint(fp: &str) -> Arc<ClientConfig> {
         .with_root_certificates(root_store)
         .with_no_client_auth();
 
-    // Emulate modern browser ALPN: HTTP/1.1 for WebSocket RFC 6455
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    cfg.resumption = rustls::client::Resumption::in_memory_sessions(128);
+    cfg.alpn_protocols = alpn;
+    cfg.resumption = rustls::client::Resumption::in_memory_sessions(256);
 
     Arc::new(cfg)
 }
 
-
+pub fn build_tls_config_for_fingerprint(fp: &str) -> Arc<ClientConfig> {
+    // Emulate modern browser ALPN: HTTP/1.1 for WebSocket RFC 6455
+    build_tls_config_for_fingerprint_alpn(fp, vec![b"http/1.1".to_vec()], true)
+}
 
 pub static TLS_CONFIG_CHROME: Lazy<Arc<ClientConfig>> =
     Lazy::new(|| build_tls_config_for_fingerprint("chrome"));
@@ -339,6 +402,30 @@ pub static TLS_CONFIG_FIREFOX: Lazy<Arc<ClientConfig>> =
     Lazy::new(|| build_tls_config_for_fingerprint("firefox"));
 pub static TLS_CONFIG_SAFARI: Lazy<Arc<ClientConfig>> =
     Lazy::new(|| build_tls_config_for_fingerprint("safari"));
+
+pub static TLS_H2_CONFIG_CHROME: Lazy<Arc<ClientConfig>> =
+    Lazy::new(|| build_tls_config_for_fingerprint_alpn("chrome", vec![b"h2".to_vec()], false));
+pub static TLS_H2_CONFIG_FIREFOX: Lazy<Arc<ClientConfig>> =
+    Lazy::new(|| build_tls_config_for_fingerprint_alpn("firefox", vec![b"h2".to_vec()], false));
+pub static TLS_H2_CONFIG_SAFARI: Lazy<Arc<ClientConfig>> =
+    Lazy::new(|| build_tls_config_for_fingerprint_alpn("safari", vec![b"h2".to_vec()], false));
+
+pub fn get_h2_tls_config_for_fingerprint(fp: &str) -> Arc<ClientConfig> {
+    let (canonical, _) = classify_fingerprint(fp.trim());
+    match canonical {
+        "firefox" => TLS_H2_CONFIG_FIREFOX.clone(),
+        "safari" | "ios" => TLS_H2_CONFIG_SAFARI.clone(),
+        "randomized" => {
+            let mut rng = rand::thread_rng();
+            match rand::RngCore::next_u32(&mut rng) % 3 {
+                0 => TLS_H2_CONFIG_CHROME.clone(),
+                1 => TLS_H2_CONFIG_FIREFOX.clone(),
+                _ => TLS_H2_CONFIG_SAFARI.clone(),
+            }
+        }
+        _ => TLS_H2_CONFIG_CHROME.clone(),
+    }
+}
 
 // SOCKS5 relay transport uses ordinary TLS, independently of camouflage settings.
 static TLS_CONFIG_RELAY: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
@@ -350,7 +437,7 @@ static TLS_CONFIG_RELAY: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
     .with_root_certificates(roots)
     .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    config.resumption = rustls::client::Resumption::in_memory_sessions(128);
+    config.resumption = rustls::client::Resumption::in_memory_sessions(256);
     Arc::new(config)
 });
 
@@ -453,7 +540,7 @@ pub fn default_ws_port() -> u16 {
     }
 }
 
-pub static TLS_RECORD_PADDING_ENABLED: AtomicBool = AtomicBool::new(true);
+pub static TLS_RECORD_PADDING_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_tls_record_padding_enabled() -> bool {
     TLS_RECORD_PADDING_ENABLED.load(Ordering::Relaxed)
@@ -706,10 +793,64 @@ enum SplitStreamState {
     Done,
 }
 
+/// Finds the byte offset(s) inside a TLS ClientHello according to `mode`:
+/// - `"sni_mid"`: single split inside the SNI hostname
+/// - `"byte_2"`: split after 2 bytes of ClientHello payload (byte 7 of wire stream)
+/// - `"byte_5"`: split after 5 bytes of ClientHello payload (byte 10 of wire stream)
+/// - `"multisplit"`: multi-point split across header + inside SNI hostname
+pub fn find_tls_split_points(buf: &[u8], mode: &str) -> Vec<usize> {
+    if buf.len() < 12 || buf[0] != 0x16 {
+        return Vec::new();
+    }
+    let sni_opt = find_sni_split_pos(buf);
+    let mut points = Vec::with_capacity(3);
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "byte_2" => {
+            if buf.len() > 7 {
+                points.push(7);
+            }
+        }
+        "byte_5" => {
+            if buf.len() > 10 {
+                points.push(10);
+            }
+        }
+        "multisplit" => {
+            if buf.len() > 10 {
+                points.push(7);
+            }
+            if let Some(sni) = sni_opt {
+                if sni > 8 && sni < buf.len() {
+                    points.push(sni);
+                    if sni + 6 < buf.len() {
+                        points.push(sni + 6);
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(sni) = sni_opt {
+                if sni > 5 && sni < buf.len() {
+                    points.push(sni);
+                }
+            }
+        }
+    }
+    if points.is_empty() {
+        if let Some(sni) = sni_opt {
+            if sni > 5 && sni < buf.len() {
+                points.push(sni);
+            }
+        }
+    }
+    points
+}
+
 pub struct TlsClientHelloSplitStream<S> {
     inner: S,
     enabled: bool,
     record_fragment: bool,
+    split_mode: String,
     splits: Vec<usize>,
     global_written: usize,
     delay: Duration,
@@ -727,10 +868,21 @@ impl<S> TlsClientHelloSplitStream<S> {
         delay: Duration,
         record_fragment: bool,
     ) -> Self {
+        Self::new_with_strategy(inner, tcp_split, "sni_mid", delay, record_fragment)
+    }
+
+    pub fn new_with_strategy(
+        inner: S,
+        tcp_split: bool,
+        split_mode: &str,
+        delay: Duration,
+        record_fragment: bool,
+    ) -> Self {
         Self {
             inner,
             enabled: tcp_split,
             record_fragment,
+            split_mode: split_mode.trim().to_string(),
             splits: Vec::new(),
             global_written: 0,
             delay,
@@ -831,13 +983,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsClientHelloSplitStream<S> {
                     }
 
                     if this.splits.is_empty() {
-                        let mut splits = Vec::with_capacity(1);
-                        // Anti-DPI split: split inside the SNI hostname string (never in the 5-byte TLS header)
-                        if let Some(sni_split) = find_sni_split_pos(buf) {
-                            if sni_split > 5 && sni_split < buf.len() {
-                                splits.push(sni_split);
-                            }
-                        }
+                        let splits = find_tls_split_points(buf, &this.split_mode);
 
                         if splits.is_empty() {
                             this.state = SplitStreamState::Done;
@@ -845,7 +991,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsClientHelloSplitStream<S> {
                         }
 
                         crate::ldebug!(
-                            "TLS ClientHello anti-DPI split applied: total_len={}, splits={:?}, delay={:?}",
+                            "TLS ClientHello anti-DPI split applied ({}): total_len={}, splits={:?}, delay={:?}",
+                            this.split_mode,
                             buf.len(),
                             splits,
                             this.delay
@@ -1096,6 +1243,7 @@ pub struct RawWebSocket {
     pub flow_controlled: bool,
     last_frame_activity_ms: AtomicU64,
     last_send_activity_ms: AtomicU64,
+    ping_sending: AtomicBool,
     awaiting_pong_active: AtomicBool,
     awaiting_pong: parking_lot::Mutex<Option<(u64, Instant)>>,
     heartbeat_nonce: AtomicU64,
@@ -1116,11 +1264,13 @@ impl HeartbeatPolicy {
         let profile = crate::network_profile::get_profile();
         if profile.websocket_keep_alive_seconds > 0 {
             let base = profile.websocket_keep_alive_seconds.clamp(15, 120);
-            let effective_secs = if !profile.screen_on || profile.power_save_mode {
-                base.max(60)
-            } else {
-                base
-            };
+            let effective_secs = crate::config::effective_keep_alive_secs_with_qos(
+                if !profile.screen_on || profile.power_save_mode {
+                    base.max(60)
+                } else {
+                    base
+                },
+            );
             let idle = Duration::from_secs(effective_secs);
             return Self {
                 idle_before_ping: idle,
@@ -1268,15 +1418,19 @@ impl RawWebSocket {
                 };
                 match pending {
                     Some((_, sent_at)) => {
-                        let elapsed_sent = now.saturating_duration_since(sent_at);
-                        if elapsed_sent >= policy.pong_deadline
-                            && elapsed_rx >= policy.pong_deadline
-                        {
-                            (2, Duration::ZERO)
+                        if self.ping_sending.load(Ordering::Acquire) {
+                            (0, Duration::from_secs(1).min(policy.pong_deadline))
                         } else {
-                            let rem_sent = policy.pong_deadline.saturating_sub(elapsed_sent);
-                            let rem_rx = policy.pong_deadline.saturating_sub(elapsed_rx);
-                            (0, rem_sent.max(rem_rx))
+                            let elapsed_sent = now.saturating_duration_since(sent_at);
+                            if elapsed_sent >= policy.pong_deadline
+                                && elapsed_rx >= policy.pong_deadline
+                            {
+                                (2, Duration::ZERO)
+                            } else {
+                                let rem_sent = policy.pong_deadline.saturating_sub(elapsed_sent);
+                                let rem_rx = policy.pong_deadline.saturating_sub(elapsed_rx);
+                                (0, rem_sent.max(rem_rx))
+                            }
                         }
                     }
                     None => {
@@ -1302,6 +1456,7 @@ impl RawWebSocket {
                         &self.recovery_scope,
                         crate::recovery::RecoveryCause::EstablishedStall,
                     );
+                    crate::autopilot::record_idle_nat_drop();
                     self.mark_closed();
                     return Err(WsError::Other(
                         "WebSocket heartbeat pong deadline exceeded".to_string(),
@@ -1379,6 +1534,7 @@ impl RawWebSocket {
             flow_controlled: false,
             last_frame_activity_ms: AtomicU64::new(now_ms),
             last_send_activity_ms: AtomicU64::new(now_ms),
+            ping_sending: AtomicBool::new(false),
             awaiting_pong_active: AtomicBool::new(false),
             awaiting_pong: parking_lot::Mutex::new(None),
             heartbeat_nonce: AtomicU64::new(0),
@@ -1412,6 +1568,42 @@ impl RawWebSocket {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
+    }
+
+    /// Non-blocking liveness probe for idle pooled WebSocket sockets.
+    /// Polls `BufReader::poll_fill_buf` with a no-op waker: `Poll::Pending` proves the
+    /// underlying socket is quiet and open (including transparent TLS 1.3 session ticket drain),
+    /// while EOF, IO/TLS error, or unexpected early data marks it closed and returns `false`.
+    pub fn is_idle_alive(&self) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let Ok(mut reader) = self.reader.try_lock() else {
+            return false;
+        };
+        let waker = futures_util::task::noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+        match Pin::new(&mut *reader).poll_fill_buf(&mut cx) {
+            Poll::Pending => true,
+            Poll::Ready(Ok(&[])) | Poll::Ready(Ok(_)) | Poll::Ready(Err(_)) => {
+                self.mark_closed();
+                false
+            }
+        }
+    }
+
+    pub async fn send_chunked(&self, data: &[u8], max_chunk_len: usize) -> Result<(), WsError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let limit = max_chunk_len.max(1024);
+        if data.len() <= limit {
+            return self.send(data).await;
+        }
+        for chunk in data.chunks(limit) {
+            self.send(chunk).await?;
+        }
+        Ok(())
     }
 
     pub async fn send(&self, data: &[u8]) -> Result<(), WsError> {
@@ -1625,6 +1817,14 @@ impl RawWebSocket {
             .heartbeat_nonce
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1);
+        struct PingSendingGuard<'a>(&'a AtomicBool);
+        impl Drop for PingSendingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.ping_sending.store(true, Ordering::Release);
+        let _sending_guard = PingSendingGuard(&self.ping_sending);
         {
             let mut state = self.awaiting_pong.lock();
             if state.is_some() {
@@ -1680,6 +1880,24 @@ impl RawWebSocket {
 
     pub async fn recv_into(&self, out: &mut Vec<u8>) -> Result<(), WsError> {
         self.recv_inner_into(None, out).await
+    }
+
+    /// Sends an RFC 6455 CLOSE control frame without locally cancelling `closed_token`,
+    /// allowing half-closed download drains to complete until the peer echoes CLOSE.
+    pub async fn send_close_frame(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let mut writer = self.writer.lock().await;
+        if self.is_closed() {
+            return;
+        }
+        writer.scratch.clear();
+        append_frame_ext(&mut writer.scratch, OP_CLOSE, &[], true, true);
+        let WriterState { half, scratch } = &mut *writer;
+        let _ = self
+            .write_buf_locked(half, scratch, WS_CONTROL_TIMEOUT.min(Duration::from_secs(5)))
+            .await;
     }
 
     pub async fn close(&self) {
@@ -1873,7 +2091,7 @@ impl RawWebSocket {
     }
 }
 
-pub const MAX_FRAME_PAYLOAD: u64 = 16 * 1024 * 1024;
+pub const MAX_FRAME_PAYLOAD: u64 = 4 * 1024 * 1024;
 
 async fn read_frame_locked_into(
     reader: &mut BufReader<tokio::io::ReadHalf<WsStream>>,
@@ -2123,14 +2341,19 @@ fn apply_socket_buffer_bounds(sock: &socket2::Socket) {
     let ceiling = crate::config::max_socket_buffer();
     let target_recv = RECV_BUF.load(Ordering::Relaxed);
     let target_send = SEND_BUF.load(Ordering::Relaxed);
+    let qos = crate::config::get_battery_qos_level();
 
     if target_recv > 0 {
         let recv_size = target_recv.clamp(MIN_SOCKET_BUFFER, ceiling) as usize;
         let _ = sock.set_recv_buffer_size(recv_size);
+    } else if qos >= 1 {
+        let _ = sock.set_recv_buffer_size(ceiling.max(MIN_SOCKET_BUFFER) as usize);
     }
     if target_send > 0 {
         let send_size = target_send.clamp(MIN_SOCKET_BUFFER, ceiling) as usize;
         let _ = sock.set_send_buffer_size(send_size);
+    } else if qos >= 1 {
+        let _ = sock.set_send_buffer_size(ceiling.max(MIN_SOCKET_BUFFER) as usize);
     }
 }
 
@@ -2341,16 +2564,25 @@ pub async fn ws_upgrade_stream(
     rand::thread_rng().fill_bytes(&mut ws_key_bytes);
     let ws_key = base64::engine::general_purpose::STANDARD.encode(ws_key_bytes);
 
+    let effective_path = if path.is_empty() { "/apiws" } else { path };
+    let is_worker_path = effective_path.contains("dst=");
+
     let (sec_ws_proto_header, early_data_applied) = match early_data {
         Some(ed) if !ed.is_empty() => {
             let encoded = encode_ws_early_data(ed);
             (format!("Sec-WebSocket-Protocol: {}\r\n", encoded), true)
         }
-        _ if relay => (String::new(), false),
+        _ if relay || is_worker_path => (String::new(), false),
         _ => ("Sec-WebSocket-Protocol: binary\r\n".to_string(), false),
     };
 
-    let effective_path = if path.is_empty() { "/apiws" } else { path };
+    let browser_headers = if relay {
+        String::new()
+    } else {
+        "Origin: https://web.telegram.org\r\n\
+         User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n"
+            .to_string()
+    };
 
     let req = format!(
         "GET {} HTTP/1.1\r\n\
@@ -2359,10 +2591,11 @@ pub async fn ws_upgrade_stream(
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {}\r\n\
          Sec-WebSocket-Version: 13\r\n\
-         {}\r\n",
+         {}{}\r\n",
         effective_path,
         host_header,
         ws_key,
+        browser_headers,
         sec_ws_proto_header
     );
 
@@ -2478,6 +2711,7 @@ pub async fn ws_upgrade_stream(
             flow_controlled: false,
             last_frame_activity_ms: AtomicU64::new(now_ms),
             last_send_activity_ms: AtomicU64::new(now_ms),
+            ping_sending: AtomicBool::new(false),
             awaiting_pong_active: AtomicBool::new(false),
             awaiting_pong: parking_lot::Mutex::new(None),
             heartbeat_nonce: AtomicU64::new(0),
@@ -2520,6 +2754,267 @@ pub async fn ws_handshake_plain_ext(
         timeout,
     )
     .await
+}
+
+#[derive(Debug, Clone)]
+pub struct EdgeByteProbeReport {
+    pub rtt_ms: u64,
+    pub bytes_received: usize,
+    pub goodput_kbps: u64,
+    pub tspu_16kb_suspected: bool,
+    pub server_closed_cleanly: bool,
+}
+
+/// Probes an edge (`addr`, `tls_sni`, `host_header`) with explicit DPI options using HTTP/1.1 Keep-Alive
+/// multi-request transfer to detect post-handshake 16 KB TSPU cutoffs and measure real goodput.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_edge_byte_payload(
+    addr: SocketAddr,
+    tls_sni: &str,
+    host_header: &str,
+    use_tls: bool,
+    split_sni: bool,
+    split_mode: &str,
+    split_delay_ms: u64,
+    record_fragment: bool,
+    fingerprint: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<EdgeByteProbeReport, WsError> {
+    if cancel.is_cancelled() {
+        return Err(WsError::Canceled);
+    }
+    let started = Instant::now();
+    let tcp = tokio::select! {
+        _ = cancel.cancelled() => return Err(WsError::Canceled),
+        res = connect_outbound_tcp(&addr, timeout.min(Duration::from_millis(2500))) => res?,
+    };
+    set_sock_opts(&tcp);
+
+    let mut stream = if use_tls {
+        let rem = timeout.saturating_sub(started.elapsed());
+        if rem.is_zero() {
+            return Err(WsError::Timeout);
+        }
+        let tls_config = tls_config_for_ws_path("/", fingerprint);
+        let connector = TlsConnector::from(tls_config);
+        let sni = server_name(tls_sni);
+        let split_stream = TlsClientHelloSplitStream::new_with_strategy(
+            tcp,
+            split_sni,
+            split_mode,
+            Duration::from_millis(split_delay_ms),
+            record_fragment,
+        );
+        let tls_stream = tokio::select! {
+            _ = cancel.cancelled() => return Err(WsError::Canceled),
+            res = tokio::time::timeout(rem, connector.connect(sni, split_stream)) => {
+                match res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => return Err(WsError::Io(e)),
+                    Err(_) => return Err(WsError::Timeout),
+                }
+            }
+        };
+        WsStream::Tls(tls_stream)
+    } else {
+        WsStream::Plain(tcp)
+    };
+
+    // Issue up to 80 pipelined/batched Keep-Alive HTTP requests against `/cdn-cgi/trace`
+    // (or `/`) in batches so total downlink crosses the ~16 KB TSPU inspection cutoff (> 24 KB).
+    let req = format!(
+        "GET /cdn-cgi/trace HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Mozilla/5.0\r\nConnection: keep-alive\r\n\r\n"
+    );
+    let mut batch = Vec::with_capacity(req.len() * 16);
+    for _ in 0..16 {
+        batch.extend_from_slice(req.as_bytes());
+    }
+
+    let mut total_rx: usize = 0;
+    let mut clean_close = false;
+    let mut stall_or_reset = false;
+    let target_bytes = 28 * 1024;
+    let mut buf = vec![0u8; 8192];
+
+    for _round in 0..5 {
+        if cancel.is_cancelled() {
+            return Err(WsError::Canceled);
+        }
+        let rem = timeout.saturating_sub(started.elapsed());
+        if rem.is_zero() {
+            stall_or_reset = total_rx > 0 && total_rx < 24 * 1024;
+            break;
+        }
+        if tokio::time::timeout(rem, stream.write_all(&batch)).await.is_err() {
+            stall_or_reset = total_rx > 0 && total_rx < 24 * 1024;
+            break;
+        }
+        let _ = stream.flush().await;
+
+        let read_deadline = Instant::now() + rem.min(Duration::from_millis(1200));
+        loop {
+            let step_rem = read_deadline.saturating_duration_since(Instant::now());
+            if step_rem.is_zero() || total_rx >= target_bytes {
+                break;
+            }
+            match tokio::time::timeout(step_rem, stream.read(&mut buf)).await {
+                Ok(Ok(0)) => {
+                    if total_rx == 0 || (!clean_close && total_rx < target_bytes) {
+                        stall_or_reset = true;
+                    }
+                    break;
+                }
+                Ok(Ok(n)) => {
+                    let prev_total = total_rx;
+                    total_rx = total_rx.saturating_add(n);
+                    if prev_total == 0 {
+                        let head = String::from_utf8_lossy(&buf[..n.min(2048)]).to_ascii_lowercase();
+                        if head.contains("connection: close") {
+                            clean_close = true;
+                        }
+                    }
+                    if total_rx >= target_bytes {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => {
+                    stall_or_reset = true;
+                    break;
+                }
+                Err(_) => {
+                    break;
+                }
+            }
+        }
+        if total_rx >= target_bytes || clean_close || stall_or_reset {
+            break;
+        }
+    }
+
+    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+    let goodput_kbps = if elapsed_ms > 0 {
+        ((total_rx as u64).saturating_mul(8)) / elapsed_ms
+    } else {
+        0
+    };
+    let tspu_16kb_suspected = (stall_or_reset && (8 * 1024..=24 * 1024).contains(&total_rx))
+        || (!clean_close && stall_or_reset && total_rx > 0 && total_rx < 24 * 1024);
+
+    if total_rx == 0 {
+        return Err(if stall_or_reset {
+            WsError::Other("empty response / reset".to_string())
+        } else {
+            WsError::Timeout
+        });
+    }
+
+    Ok(EdgeByteProbeReport {
+        rtt_ms: elapsed_ms,
+        bytes_received: total_rx,
+        goodput_kbps,
+        tspu_16kb_suspected,
+        server_closed_cleanly: clean_close,
+    })
+}
+
+/// Probes a single `SocketAddr` with explicit TLS/SNI-split/padding/fingerprint flags
+/// without mutating global transport configuration.
+#[allow(clippy::too_many_arguments)]
+pub async fn ws_probe_endpoint_with_options(
+    addr: SocketAddr,
+    tls_sni: &str,
+    host_header: &str,
+    path: &str,
+    use_tls: bool,
+    split_sni: bool,
+    tls_padding: bool,
+    fingerprint: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(RawWebSocket, u64), WsError> {
+    ws_probe_endpoint_detailed(
+        addr,
+        tls_sni,
+        host_header,
+        path,
+        use_tls,
+        split_sni,
+        "sni_mid",
+        0,
+        tls_padding,
+        fingerprint,
+        timeout,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn ws_probe_endpoint_detailed(
+    addr: SocketAddr,
+    tls_sni: &str,
+    host_header: &str,
+    path: &str,
+    use_tls: bool,
+    split_sni: bool,
+    split_mode: &str,
+    split_delay_ms: u64,
+    record_fragment: bool,
+    fingerprint: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(RawWebSocket, u64), WsError> {
+    if cancel.is_cancelled() {
+        return Err(WsError::Canceled);
+    }
+    let started = Instant::now();
+    let tcp = tokio::select! {
+        _ = cancel.cancelled() => return Err(WsError::Canceled),
+        res = connect_outbound_tcp(&addr, timeout) => res?,
+    };
+    set_sock_opts(&tcp);
+
+    let ws_stream = if use_tls {
+        let rem = timeout.saturating_sub(started.elapsed());
+        if rem.is_zero() {
+            return Err(WsError::Timeout);
+        }
+        let tls_config = tls_config_for_ws_path(path, fingerprint);
+        let connector = TlsConnector::from(tls_config);
+        let sni = server_name(tls_sni);
+        let split_stream = TlsClientHelloSplitStream::new_with_strategy(
+            tcp,
+            split_sni,
+            split_mode,
+            Duration::from_millis(split_delay_ms),
+            record_fragment,
+        );
+        let tls_stream = tokio::select! {
+            _ = cancel.cancelled() => return Err(WsError::Canceled),
+            res = tokio::time::timeout(rem, connector.connect(sni, split_stream)) => {
+                match res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => return Err(WsError::Io(e)),
+                    Err(_) => return Err(WsError::Timeout),
+                }
+            }
+        };
+        WsStream::Tls(tls_stream)
+    } else {
+        WsStream::Plain(tcp)
+    };
+
+    let rem = timeout.saturating_sub(started.elapsed());
+    if rem.is_zero() {
+        return Err(WsError::Timeout);
+    }
+    let ws = tokio::select! {
+        _ = cancel.cancelled() => return Err(WsError::Canceled),
+        res = ws_upgrade_stream(ws_stream, host_header, path, None, rem) => res?,
+    };
+    let rtt_ms = started.elapsed().as_millis().max(1) as u64;
+    Ok((ws, rtt_ms))
 }
 
 pub async fn ws_connect_happy_eyeballs_split_ext(
@@ -2626,8 +3121,8 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
             }
 
             let candidate_res = async {
-                // Throttle parallel candidate dials only when explicitly enabled in advanced settings
-                let _mobile_dial_permit = if crate::config::is_dial_throttling_enabled() && MOBILE_NETWORK.load(Ordering::Relaxed) {
+                // Throttle parallel candidate dials on mobile OR when thermal/battery QoS is active
+                let _mobile_dial_permit = if crate::config::is_dial_throttling_effective(MOBILE_NETWORK.load(Ordering::Relaxed)) {
                     Some(acquire_mobile_dial_permit(&cancel).await?)
                 } else {
                     None
@@ -2692,11 +3187,13 @@ pub async fn ws_connect_happy_eyeballs_split_with_tls(
                     );
 
                     let should_split = should_split_tls_sni(&tls_sni);
-                    let split_stream = TlsClientHelloSplitStream::new_with_options(
+                    let split_stream = TlsClientHelloSplitStream::new_with_strategy(
                         stream,
                         should_split,
-                        Duration::ZERO,
-                        is_tls_record_padding_enabled(),
+                        crate::config::get_tls_split_mode_str(),
+                        Duration::from_millis(crate::config::get_tls_split_delay_ms()),
+                        crate::config::is_tls_record_fragment_enabled()
+                            || is_tls_record_padding_enabled(),
                     );
 
                     let tls_start = Instant::now();
@@ -3134,7 +3631,7 @@ mod tests {
 
     #[test]
     fn test_max_frame_payload_limit() {
-        assert_eq!(MAX_FRAME_PAYLOAD, 16 * 1024 * 1024);
+        assert_eq!(MAX_FRAME_PAYLOAD, 4 * 1024 * 1024);
     }
 
     #[test]
@@ -3413,5 +3910,83 @@ mod tests {
         );
         assert!(ws2.is_closed());
         ping_sender.abort();
+    }
+
+    #[cfg(feature = "heartbeat-test-utils")]
+    #[tokio::test]
+    async fn ws_is_idle_alive_detects_peer_eof_and_send_chunked_caps_worker_frames() {
+        use tokio::io::AsyncReadExt;
+
+        // 1. Live socket returns is_idle_alive() == true; peer EOF or shutdown flips it to false.
+        let (ws, peer) = ws_test_pair().await;
+        assert!(ws.is_idle_alive(), "fresh idle WS must report alive");
+        drop(peer);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !ws.is_idle_alive(),
+            "peer EOF must immediately mark idle WS non-reusable without blocking"
+        );
+        assert!(ws.is_closed(), "EOF probe must also latch is_closed()");
+
+        // 2. Worker tunnel send_chunked splits >64 KiB payloads into distinct <=64 KiB WS messages
+        //    so Cloudflare Workers' <1 MiB per-message limit is never exceeded even across fragments.
+        let (ws2, mut peer2) = ws_test_pair().await;
+        let payload = vec![0x5Bu8; 150 * 1024]; // 150 KiB -> 64 + 64 + 22 KiB WS messages
+        let reader_task = tokio::spawn(async move {
+            let mut msg_lengths = Vec::new();
+            let mut total = 0usize;
+            while total < 150 * 1024 {
+                let mut current_msg_len = 0usize;
+                let mut first_fragment = true;
+                loop {
+                    let mut hdr = [0u8; 2];
+                    peer2.read_exact(&mut hdr).await.unwrap();
+                    let fin = (hdr[0] & 0x80) != 0;
+                    let opcode = hdr[0] & 0x0F;
+                    if first_fragment {
+                        assert_eq!(opcode, OP_BINARY, "first fragment must be OP_BINARY");
+                        first_fragment = false;
+                    } else {
+                        assert_eq!(opcode, OP_CONTINUATION, "subsequent fragments must be OP_CONTINUATION");
+                    }
+                    let b1 = hdr[1];
+                    assert!((b1 & 0x80) != 0, "client WS frame must be masked");
+                    let len = match b1 & 0x7F {
+                        126 => {
+                            let mut ext = [0u8; 2];
+                            peer2.read_exact(&mut ext).await.unwrap();
+                            u16::from_be_bytes(ext) as usize
+                        }
+                        127 => {
+                            let mut ext = [0u8; 8];
+                            peer2.read_exact(&mut ext).await.unwrap();
+                            u64::from_be_bytes(ext) as usize
+                        }
+                        other => other as usize,
+                    };
+                    let mut mask = [0u8; 4];
+                    peer2.read_exact(&mut mask).await.unwrap();
+                    let mut body = vec![0u8; len];
+                    peer2.read_exact(&mut body).await.unwrap();
+                    current_msg_len += len;
+                    if fin {
+                        break;
+                    }
+                }
+                assert!(
+                    current_msg_len <= 64 * 1024,
+                    "WS message len {} exceeded 64 KiB cap",
+                    current_msg_len
+                );
+                msg_lengths.push(current_msg_len);
+                total += current_msg_len;
+            }
+            msg_lengths
+        });
+
+        ws2.send_chunked(&payload, 64 * 1024).await.unwrap();
+        let msg_lengths = reader_task.await.unwrap();
+        assert_eq!(msg_lengths, vec![64 * 1024, 64 * 1024, 22 * 1024]);
     }
 }

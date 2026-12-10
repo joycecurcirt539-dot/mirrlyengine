@@ -5,16 +5,26 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-struct TlsGuard;
+struct TlsGuard(std::os::raw::c_int);
+impl TlsGuard {
+    fn new_disabled() -> Self {
+        let prev = IsTlsEnabled();
+        SetTlsEnabled(0);
+        Self(prev)
+    }
+}
 impl Drop for TlsGuard {
     fn drop(&mut self) {
-        SetTlsEnabled(0);
+        SetTlsEnabled(self.0);
     }
 }
 
 #[tokio::test]
 async fn disabled_tls_uses_plain_ws_without_tls_handshakes() {
-    let _guard = TlsGuard;
+    assert_eq!(IsTlsEnabled(), 0);
+    assert_eq!(default_ws_port(), 80);
+
+    let _guard = TlsGuard::new_disabled();
     assert_eq!(IsTlsEnabled(), 0);
     assert_eq!(default_ws_port(), 80);
 

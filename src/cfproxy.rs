@@ -839,6 +839,10 @@ pub const CF_ANYCAST_IPS_V4: &[&str] = &[
     "188.114.97.1",
     "104.21.234.180",
     "188.114.96.1",
+    "172.67.153.159",
+    "162.159.193.1",
+    "104.17.175.85",
+    "104.18.2.161",
 ];
 
 pub const CF_ANYCAST_IPS_V6: &[&str] = &[
@@ -1302,12 +1306,14 @@ async fn resolve_dual_stack_ips_uncached(
         }
     }
 
-    // 1. First, try fast system DNS lookup (network-bound, dual-stack via getaddrinfo)
+    // 1. Check explicit DoH preference or prepare system + DoH strategy.
+    let doh_mode = crate::config::get_doh_mode_str();
     let host = format!("{}:{}", domain, crate::ws::default_ws_port());
     let mut addrs_list = Vec::new();
-    if let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(&host)).await {
-        for a in addrs {
-            let ip = a.ip();
+
+    if matches!(doh_mode, "yandex" | "comss" | "adguard" | "cloudflare_clean") {
+        let doh_ips = resolve_via_doh_provider(doh_mode, domain).await;
+        for ip in doh_ips {
             let valid = if is_cf_eligible {
                 is_valid_public_dns_ip(&ip)
             } else {
@@ -1315,6 +1321,48 @@ async fn resolve_dual_stack_ips_uncached(
             };
             if valid && !addrs_list.contains(&ip) {
                 addrs_list.push(ip);
+            }
+        }
+        if !addrs_list.is_empty() {
+            crate::config::set_last_doh_provider(doh_mode);
+        }
+    }
+
+    // 2. System DNS lookup (fast network-bound, dual-stack via getaddrinfo)
+    if addrs_list.is_empty() {
+        if let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(&host)).await {
+            for a in addrs {
+                let ip = a.ip();
+                let valid = if is_cf_eligible {
+                    is_valid_public_dns_ip(&ip)
+                } else {
+                    !ip.is_unspecified() && !ip.is_multicast()
+                };
+                if valid && !addrs_list.contains(&ip) {
+                    addrs_list.push(ip);
+                }
+            }
+        }
+        if !addrs_list.is_empty() {
+            crate::config::set_last_doh_provider("system");
+        }
+    }
+
+    // 3. Auto DoH fallback when system DNS failed, timed out, or returned only bogons
+    if addrs_list.is_empty() && doh_mode == "auto" {
+        if let Some((provider, doh_ips)) = resolve_via_best_doh(domain).await {
+            for ip in doh_ips {
+                let valid = if is_cf_eligible {
+                    is_valid_public_dns_ip(&ip)
+                } else {
+                    !ip.is_unspecified() && !ip.is_multicast()
+                };
+                if valid && !addrs_list.contains(&ip) {
+                    addrs_list.push(ip);
+                }
+            }
+            if !addrs_list.is_empty() {
+                crate::config::set_last_doh_provider(provider);
             }
         }
     }
@@ -1360,6 +1408,265 @@ async fn resolve_dual_stack_ips_uncached(
         return Vec::new();
     }
     default_cf_anycast_dual_stack()
+}
+
+// ---------------------------------------------------------------------------
+// Built-in RFC 8484 DoH Resolver (no extra crate dependencies)
+// ---------------------------------------------------------------------------
+
+struct DohProviderSpec {
+    name: &'static str,
+    sni: &'static str,
+    bootstrap_ips: &'static [&'static str],
+    path: &'static str,
+}
+
+const DOH_PROVIDERS: &[DohProviderSpec] = &[
+    DohProviderSpec {
+        name: "yandex",
+        sni: "dns.yandex.net",
+        bootstrap_ips: &["77.88.8.8", "77.88.8.1"],
+        path: "/dns-query",
+    },
+    DohProviderSpec {
+        name: "adguard",
+        sni: "dns.adguard-dns.com",
+        bootstrap_ips: &["94.140.14.14", "94.140.15.15"],
+        path: "/dns-query",
+    },
+    DohProviderSpec {
+        name: "cloudflare_clean",
+        sni: "cloudflare-dns.com",
+        bootstrap_ips: &["188.114.96.1", "162.159.192.1", "1.1.1.1"],
+        path: "/dns-query",
+    },
+    DohProviderSpec {
+        name: "comss",
+        sni: "dns.comss.one",
+        bootstrap_ips: &[],
+        path: "/dns-query",
+    },
+];
+
+pub fn build_dns_wire_query(domain: &str, qtype: u16) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&[0x13, 0x37, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in domain.trim().trim_end_matches('.').split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            continue;
+        }
+        pkt.push(bytes.len() as u8);
+        pkt.extend_from_slice(bytes);
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt
+}
+
+fn skip_dns_name(buf: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    let mut hops = 0usize;
+    let mut jumped_end: Option<usize> = None;
+    loop {
+        if pos >= buf.len() || hops > 16 {
+            return None;
+        }
+        let len = buf[pos];
+        if len == 0 {
+            return Some(jumped_end.unwrap_or(pos + 1));
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= buf.len() {
+                return None;
+            }
+            if jumped_end.is_none() {
+                jumped_end = Some(pos + 2);
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (buf[pos + 1] as usize);
+            pos = ptr;
+            hops += 1;
+        } else {
+            pos = pos.checked_add(1 + len as usize)?;
+        }
+    }
+}
+
+pub fn parse_dns_wire_ips(pkt: &[u8]) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    if pkt.len() < 12 || (pkt[3] & 0x0F) != 0 {
+        return out;
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(pkt, pos) else {
+            return out;
+        };
+        if next + 4 > pkt.len() {
+            return out;
+        }
+        pos = next + 4;
+    }
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(pkt, pos) else {
+            break;
+        };
+        if next + 10 > pkt.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start.saturating_add(rdlen);
+        if rdata_end > pkt.len() {
+            break;
+        }
+        if rtype == 1 && rdlen == 4 {
+            out.push(IpAddr::V4(std::net::Ipv4Addr::new(
+                pkt[rdata_start],
+                pkt[rdata_start + 1],
+                pkt[rdata_start + 2],
+                pkt[rdata_start + 3],
+            )));
+        } else if rtype == 28 && rdlen == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&pkt[rdata_start..rdata_end]);
+            out.push(IpAddr::V6(std::net::Ipv6Addr::from(octets)));
+        }
+        pos = rdata_end;
+    }
+    out
+}
+
+async fn doh_post_query(
+    addr: SocketAddr,
+    sni: &str,
+    path: &str,
+    wire_query: &[u8],
+    timeout: Duration,
+) -> Option<Vec<IpAddr>> {
+    let tcp = crate::ws::connect_outbound_tcp(&addr, timeout.min(Duration::from_millis(1600)))
+        .await
+        .ok()?;
+    let tls_cfg = get_tls_config_for_fingerprint("chrome");
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+    let srv_name = server_name(sni);
+    let mut tls = tokio::time::timeout(
+        timeout.min(Duration::from_millis(1800)),
+        connector.connect(srv_name, tcp),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    let hdr = format!(
+        "POST {path} HTTP/1.1\r\nHost: {sni}\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        wire_query.len()
+    );
+    tls.write_all(hdr.as_bytes()).await.ok()?;
+    tls.write_all(wire_query).await.ok()?;
+    tls.flush().await.ok()?;
+
+    let mut raw = Vec::with_capacity(1024);
+    let mut buf = [0u8; 1024];
+    let deadline = Instant::now() + timeout.min(Duration::from_millis(1800));
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() || raw.len() >= 16384 {
+            break;
+        }
+        match tokio::time::timeout(rem, tls.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => raw.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..sep]).ok()?;
+    if !head.contains(" 200 ") {
+        return None;
+    }
+    let body = &raw[sep + 4..];
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        let mut decoded = Vec::new();
+        let mut p = 0;
+        while p < body.len() {
+            let line_end = match body[p..].windows(2).position(|w| w == b"\r\n") {
+                Some(idx) => p + idx,
+                None => break,
+            };
+            let len_str = std::str::from_utf8(&body[p..line_end]).unwrap_or("").split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(len_str, 16).unwrap_or(0);
+            if chunk_len == 0 {
+                break;
+            }
+            let data_start = line_end + 2;
+            let data_end = data_start.saturating_add(chunk_len);
+            if data_end > body.len() {
+                break;
+            }
+            decoded.extend_from_slice(&body[data_start..data_end]);
+            p = data_end.saturating_add(2);
+        }
+        let ips = parse_dns_wire_ips(&decoded);
+        if ips.is_empty() { None } else { Some(ips) }
+    } else {
+        let ips = parse_dns_wire_ips(body);
+        if ips.is_empty() { None } else { Some(ips) }
+    }
+}
+
+pub async fn resolve_via_doh_provider(provider_name: &str, domain: &str) -> Vec<IpAddr> {
+    let Some(spec) = DOH_PROVIDERS.iter().find(|p| p.name == provider_name) else {
+        return Vec::new();
+    };
+    let mut endpoints: Vec<SocketAddr> = spec
+        .bootstrap_ips
+        .iter()
+        .filter_map(|s| s.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 443)))
+        .collect();
+    if endpoints.is_empty() {
+        if let Ok(Ok(addrs)) = tokio::time::timeout(
+            Duration::from_millis(900),
+            tokio::net::lookup_host(format!("{}:443", spec.sni)),
+        )
+        .await
+        {
+            endpoints.extend(addrs.take(2));
+        }
+    }
+    let q4 = build_dns_wire_query(domain, 1);
+    for addr in endpoints.into_iter().take(2) {
+        if let Some(ips) = doh_post_query(addr, spec.sni, spec.path, &q4, Duration::from_millis(2200)).await {
+            if !ips.is_empty() {
+                return ips;
+            }
+        }
+    }
+    Vec::new()
+}
+
+pub async fn resolve_via_best_doh(domain: &str) -> Option<(&'static str, Vec<IpAddr>)> {
+    for spec in DOH_PROVIDERS {
+        let ips = resolve_via_doh_provider(spec.name, domain).await;
+        if !ips.is_empty() {
+            return Some((spec.name, ips));
+        }
+    }
+    None
+}
+
+pub async fn probe_doh_provider_rtt(provider_name: &str, test_domain: &str) -> Option<u64> {
+    let started = Instant::now();
+    let ips = resolve_via_doh_provider(provider_name, test_domain).await;
+    if ips.is_empty() {
+        None
+    } else {
+        Some(started.elapsed().as_millis().max(1) as u64)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2159,6 +2466,7 @@ mod tests {
     #[test]
     fn test_select_flowseal_candidates_per_dc_pin_and_429_failover() {
         let _guard = crate::config::FlowsealPerDcTestGuard::acquire();
+        let _rescue_guard = crate::config::MediaRescueTestGuard::acquire();
         clear_cfproxy_429_cooldowns();
         crate::balancer::BALANCER.write().reset_ranking();
 
@@ -2218,6 +2526,7 @@ mod tests {
     #[test]
     fn test_select_flowseal_candidates_strict_disjoint_across_all_dcs_and_small_pools() {
         let _guard = crate::config::FlowsealPerDcTestGuard::acquire();
+        let _rescue_guard = crate::config::MediaRescueTestGuard::acquire();
         clear_cfproxy_429_cooldowns();
         crate::balancer::BALANCER.write().reset_ranking();
 
@@ -2338,6 +2647,7 @@ mod tests {
     #[test]
     fn test_experimental_per_dc_toggle_off_preserves_legacy_behavior() {
         let _guard = crate::config::FlowsealPerDcTestGuard::acquire();
+        let _rescue_guard = crate::config::MediaRescueTestGuard::acquire();
         clear_cfproxy_429_cooldowns();
         crate::balancer::BALANCER.write().reset_ranking();
 
@@ -2351,7 +2661,7 @@ mod tests {
             .write()
             .update_domains_list(&domains);
 
-        // Experimental toggle is OFF by default.
+        // Guard explicitly disables experimental per-DC routing to test legacy behavior.
         assert!(!crate::config::is_flowseal_per_dc_enabled());
 
         // Even if a pin is saved in config, it MUST NOT take effect while toggle is OFF.

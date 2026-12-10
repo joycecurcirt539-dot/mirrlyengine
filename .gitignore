@@ -1,7 +1,11 @@
+# Build & Cargo outputs
 /target/
 /test_build/
+/dist/
+/release_artifacts/
 **/*.rs.bk
-*.apk
+*.d
+*.rlib
 *.pdb
 *.dll
 *.lib
@@ -9,8 +13,38 @@
 *.dylib
 *.a
 *.exe
+*.apk
+*.xcframework/
+*.profraw
+*.profdata
+
+# Benchmark outputs & runtime caches
+pc_report.*
+pc_gauntlet.*
+pc_offline.*
+*_report.html
+*_report.json
+bench_report*.html
+bench_report*.json
+autopilot-profiles-cache.json
+
+# Logs & temporary files
 *.log
+*.tmp
+*.bak
+*.swp
+*~
+/scratch/
+
+# Agent / local instructions
+/.agents/
+GEMINI.md
+
+# OS & IDE metadata
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+.vs/
+*.user
+*.suo

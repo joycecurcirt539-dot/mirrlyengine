@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 // Constants & Configuration
 // ---------------------------------------------------------------------------
 
-// Controls TCP_NODELAY on proxy and WebSocket sockets (default false = Nagle enabled; toggled via SetTcpNoDelay).
-pub static TCP_NODELAY: AtomicBool = AtomicBool::new(false);
+// Controls TCP_NODELAY on proxy and WebSocket sockets (default true to eliminate Delayed ACK stalls; toggled via SetTcpNoDelay).
+pub static TCP_NODELAY: AtomicBool = AtomicBool::new(true);
 pub static SOCKS5_OPTIMISTIC_RESPONSE: AtomicBool = AtomicBool::new(true);
 
 pub const SOCKS5_UPLINK_WORKER: i32 = 0;
@@ -168,12 +168,16 @@ pub fn adaptive_dial_timeout(is_mobile: bool) -> Duration {
     }
 }
 
-/// Adaptive parallel TCP/TLS candidate socket throttle limit.
+/// Physical parallel dial throttling inside ws.rs (`true` when user enabled OR thermal/drain QoS active)
 pub fn adaptive_parallel_socket_limit() -> usize {
+    let qos = get_battery_qos_level();
+    if qos >= 2 {
+        return 1;
+    }
     let profile = crate::network_profile::get_profile();
     let rtt = profile.transport_sli.smoothed_rtt_ms;
     let jitter = profile.transport_sli.jitter_ms;
-    if profile.is_constrained() {
+    let base = if profile.is_constrained() {
         if profile.power_save_mode || profile.congested || rtt > 500 || jitter > 250 {
             2
         } else if rtt > 0 && rtt < 100 {
@@ -189,6 +193,11 @@ pub fn adaptive_parallel_socket_limit() -> usize {
         } else {
             6
         }
+    };
+    if qos == 1 {
+        base.min(2)
+    } else {
+        base
     }
 }
 
@@ -235,7 +244,12 @@ pub static MAX_SOCKET_BUFFER_CEILING: AtomicI32 = AtomicI32::new(DEFAULT_MAX_SOC
 
 #[inline]
 pub fn max_socket_buffer() -> i32 {
-    MAX_SOCKET_BUFFER_CEILING.load(Ordering::Relaxed)
+    let ceiling = MAX_SOCKET_BUFFER_CEILING.load(Ordering::Relaxed);
+    match get_battery_qos_level() {
+        2 => ceiling.min(128 * 1024),
+        1 => ceiling.min(256 * 1024),
+        _ => ceiling,
+    }
 }
 
 #[inline]
@@ -288,7 +302,8 @@ pub static MTPROTO_STANDBY_PER_ACTIVE_SLOT_REQUESTED: AtomicI32 =
 pub static LOG_VERBOSE: AtomicBool = AtomicBool::new(false);
 /// Set by the Android connectivity observer. Wi-Fi keeps the existing tuning;
 /// cellular uses a smaller shared dial budget and a conservative idle pool.
-pub static MOBILE_NETWORK: AtomicBool = AtomicBool::new(false);
+/// Defaults to `true` on Android (cellular profile enabled by default) and `false` on desktop/iOS.
+pub static MOBILE_NETWORK: AtomicBool = AtomicBool::new(cfg!(target_os = "android"));
 /// Mirrors `NetworkProfile.screen_on` for lock-free checks in warm pools, heartbeats, and timers.
 pub static SCREEN_ON: AtomicBool = AtomicBool::new(true);
 /// Mirrors `NetworkProfile.power_save_mode` for lock-free checks in socket options and pools.
@@ -318,6 +333,12 @@ pub fn is_dial_throttling_enabled() -> bool {
     DIAL_THROTTLING_ENABLED.load(Ordering::Relaxed)
 }
 
+#[inline]
+pub fn is_dial_throttling_effective(is_mobile: bool) -> bool {
+    let qos = get_battery_qos_level();
+    qos >= 1 || (DIAL_THROTTLING_ENABLED.load(Ordering::Relaxed) && is_mobile)
+}
+
 pub fn set_dial_throttling_enabled(enabled: bool) {
     DIAL_THROTTLING_ENABLED.store(enabled, Ordering::Relaxed);
 }
@@ -333,10 +354,19 @@ pub const MTPROTO_MAX_STANDBY: i32 = 4;
 /// On mobile: 1 standby socket to keep resource and radio footprint minimal.
 /// On Wi-Fi: requested pool size clamped to 1..4 (native upper bound).
 pub fn effective_mtproto_standby(requested: i32, is_mobile: bool) -> usize {
-    if is_mobile {
+    let qos = get_battery_qos_level();
+    if qos >= 2 {
+        return 1;
+    }
+    let base = if is_mobile {
         1
     } else {
         requested.clamp(MTPROTO_MIN_STANDBY, MTPROTO_MAX_STANDBY) as usize
+    };
+    if qos == 1 {
+        base.min(2)
+    } else {
+        base
     }
 }
 
@@ -406,19 +436,19 @@ pub static CFPROXY_429: Lazy<RwLock<HashMap<String, Cfproxy429State>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 
 // Flowseal Anycast CDN per-DC routing configuration (independent of Cloudflare Worker `user_domain`).
-pub static FLOWSEAL_PER_DC_ENABLED: AtomicBool = AtomicBool::new(false);
+pub static FLOWSEAL_PER_DC_ENABLED: AtomicBool = AtomicBool::new(true);
 
 // ---------------------------------------------------------------------------
-// Media Rescue & Recovery Settings (Opt-in, default OFF to preserve baseline)
+// Media Rescue & Recovery Settings (CDN/domain recovery defaults ON, Worker gateway DEFAULT)
 // ---------------------------------------------------------------------------
 
 /// Option 1 (Flowseal CDN + Cloudflare Worker): Split TLS ClientHello SNI on ALL domains
 /// (including `.co.uk`, `.com`, and custom worker domains), not just `workers.dev`/`pages.dev`.
-pub static TLS_SPLIT_ALL_DOMAINS_ENABLED: AtomicBool = AtomicBool::new(false);
+pub static TLS_SPLIT_ALL_DOMAINS_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Option 2 (Flowseal CDN + Cloudflare Worker): Automatically fall back to port 80 plain HTTP
 /// WebSocket (`/apiws` carries end-to-end MTProto encryption) if TLS 443 handshake fails/times out.
-pub static WS_HTTP_FALLBACK_ENABLED: AtomicBool = AtomicBool::new(false);
+pub static WS_HTTP_FALLBACK_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Option 3 (Cloudflare Worker only): Target Telegram DC4/DC2 media gateway IP policy.
 pub const MEDIA_GATEWAY_DEFAULT: i32 = 0;
@@ -428,12 +458,229 @@ pub static MEDIA_GATEWAY_MODE: AtomicI32 = AtomicI32::new(MEDIA_GATEWAY_DEFAULT)
 
 /// Option 4 (Flowseal CDN + Cloudflare Worker · SOCKS5): Wait for upstream WebSocket readiness
 /// on media streams before sending `0x05 0x00` SOCKS5 reply so Telegram immediately retries on failure.
-pub static SOCKS5_SAFE_MEDIA_HANDSHAKE_ENABLED: AtomicBool = AtomicBool::new(false);
+pub static SOCKS5_SAFE_MEDIA_HANDSHAKE_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Option 5 (Flowseal CDN only): Stripe/rotate concurrent media download streams across top healthy
 /// Anycast CDN domains to prevent Cloudflare Edge HTTP 429 rate-limiting under multi-chunk downloads.
-pub static MEDIA_CDN_STRIPE_ENABLED: AtomicBool = AtomicBool::new(false);
+pub static MEDIA_CDN_STRIPE_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static MEDIA_STRIPE_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+pub const TLS_SPLIT_MODE_SNI_MID: u8 = 0;
+pub const TLS_SPLIT_MODE_BYTE_2: u8 = 1;
+pub const TLS_SPLIT_MODE_BYTE_5: u8 = 2;
+pub const TLS_SPLIT_MODE_MULTISPLIT: u8 = 3;
+
+pub static TLS_SPLIT_MODE: AtomicU8 = AtomicU8::new(TLS_SPLIT_MODE_SNI_MID);
+pub static TLS_SPLIT_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+pub static TLS_RECORD_FRAGMENT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub const TRANSPORT_ALPN_WS_HTTP11: u8 = 0;
+pub const TRANSPORT_ALPN_H2: u8 = 1;
+pub const TRANSPORT_ALPN_HTTP80: u8 = 2;
+pub static TRANSPORT_ALPN_MODE: AtomicU8 = AtomicU8::new(TRANSPORT_ALPN_WS_HTTP11);
+
+pub const DOH_MODE_AUTO: u8 = 0;
+pub const DOH_MODE_SYSTEM_ONLY: u8 = 1;
+pub const DOH_MODE_YANDEX: u8 = 2;
+pub const DOH_MODE_COMSS: u8 = 3;
+pub const DOH_MODE_ADGUARD: u8 = 4;
+pub const DOH_MODE_CLOUDFLARE_CLEAN: u8 = 5;
+pub static DOH_MODE: AtomicU8 = AtomicU8::new(DOH_MODE_AUTO);
+pub static LAST_DOH_PROVIDER: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new("system".to_string()));
+
+/// 0 = adaptive/default mobile 1240, -1 = disable clamp, 536..1460 = explicit TCP MSS bytes.
+pub static TCP_MSS_BYTES: AtomicI32 = AtomicI32::new(0);
+
+/// 0 = default `WS_POOL_REUSE_MAX_AGE` (120s), else explicit zombie pool max age in seconds (10..300).
+pub static ZOMBIE_POOL_MAX_AGE_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// 0 = NONE (full speed), 1 = MODERATE (balanced thermal/battery cooldown), 2 = SEVERE (aggressive cooling).
+pub static BATTERY_QOS_LEVEL: AtomicI32 = AtomicI32::new(0);
+pub static DEVICE_THERMAL_STATUS: AtomicI32 = AtomicI32::new(0);
+pub static DEVICE_TEMP_TENTHS_C: AtomicI32 = AtomicI32::new(0);
+pub static DEVICE_CURRENT_NOW_MA: AtomicI32 = AtomicI32::new(0);
+pub static DEVICE_HEAT_RATE_TENTHS_PER_MIN: AtomicI32 = AtomicI32::new(0);
+pub static DEVICE_IS_CHARGING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DevicePowerTelemetry {
+    pub thermal_status: i32,
+    pub temp_tenths_c: i32,
+    pub current_now_ma: i32,
+    pub heat_rate_tenths_per_min: i32,
+    pub is_charging: bool,
+}
+
+#[inline]
+pub fn get_battery_qos_level() -> i32 {
+    BATTERY_QOS_LEVEL.load(Ordering::Relaxed).clamp(0, 2)
+}
+
+#[inline]
+pub fn set_battery_qos_level(level: i32) {
+    BATTERY_QOS_LEVEL.store(level.clamp(0, 2), Ordering::Release);
+}
+
+#[inline]
+pub fn set_device_power_telemetry(
+    thermal_status: i32,
+    temp_tenths_c: i32,
+    current_now_ma: i32,
+    heat_rate_tenths_per_min: i32,
+    is_charging: bool,
+) {
+    DEVICE_THERMAL_STATUS.store(thermal_status.clamp(0, 6), Ordering::Release);
+    DEVICE_TEMP_TENTHS_C.store(temp_tenths_c.clamp(-400, 1200), Ordering::Release);
+    DEVICE_CURRENT_NOW_MA.store(current_now_ma.clamp(-10_000, 20_000), Ordering::Release);
+    DEVICE_HEAT_RATE_TENTHS_PER_MIN.store(heat_rate_tenths_per_min.clamp(-500, 500), Ordering::Release);
+    DEVICE_IS_CHARGING.store(is_charging, Ordering::Release);
+}
+
+#[inline]
+pub fn get_device_power_telemetry() -> DevicePowerTelemetry {
+    DevicePowerTelemetry {
+        thermal_status: DEVICE_THERMAL_STATUS.load(Ordering::Relaxed),
+        temp_tenths_c: DEVICE_TEMP_TENTHS_C.load(Ordering::Relaxed),
+        current_now_ma: DEVICE_CURRENT_NOW_MA.load(Ordering::Relaxed),
+        heat_rate_tenths_per_min: DEVICE_HEAT_RATE_TENTHS_PER_MIN.load(Ordering::Relaxed),
+        is_charging: DEVICE_IS_CHARGING.load(Ordering::Relaxed),
+    }
+}
+
+#[inline]
+pub fn effective_keep_alive_secs_with_qos(base_secs: u64) -> u64 {
+    match get_battery_qos_level() {
+        2 => base_secs.max(90).clamp(15, 120),
+        1 => base_secs.max(60).clamp(15, 120),
+        _ => base_secs.clamp(15, 120),
+    }
+}
+
+#[inline]
+pub fn get_tls_split_mode_str() -> &'static str {
+    match TLS_SPLIT_MODE.load(Ordering::Acquire) {
+        TLS_SPLIT_MODE_BYTE_2 => "byte_2",
+        TLS_SPLIT_MODE_BYTE_5 => "byte_5",
+        TLS_SPLIT_MODE_MULTISPLIT => "multisplit",
+        _ => "sni_mid",
+    }
+}
+
+#[inline]
+pub fn set_tls_split_mode_str(mode: &str) {
+    let code = match mode.trim().to_ascii_lowercase().as_str() {
+        "byte_2" => TLS_SPLIT_MODE_BYTE_2,
+        "byte_5" => TLS_SPLIT_MODE_BYTE_5,
+        "multisplit" => TLS_SPLIT_MODE_MULTISPLIT,
+        _ => TLS_SPLIT_MODE_SNI_MID,
+    };
+    TLS_SPLIT_MODE.store(code, Ordering::Release);
+}
+
+#[inline]
+pub fn get_tls_split_delay_ms() -> u64 {
+    TLS_SPLIT_DELAY_MS.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_tls_split_delay_ms(delay_ms: u64) {
+    TLS_SPLIT_DELAY_MS.store(delay_ms.min(100), Ordering::Release);
+}
+
+#[inline]
+pub fn is_tls_record_fragment_enabled() -> bool {
+    TLS_RECORD_FRAGMENT_ENABLED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_tls_record_fragment_enabled(enabled: bool) {
+    TLS_RECORD_FRAGMENT_ENABLED.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub fn get_transport_alpn_mode_str() -> &'static str {
+    match TRANSPORT_ALPN_MODE.load(Ordering::Acquire) {
+        TRANSPORT_ALPN_H2 => "h2",
+        TRANSPORT_ALPN_HTTP80 => "http80",
+        _ => "ws_http11",
+    }
+}
+
+#[inline]
+pub fn set_transport_alpn_mode_str(mode: &str) {
+    let code = match mode.trim().to_ascii_lowercase().as_str() {
+        "h2" | "http2" => TRANSPORT_ALPN_H2,
+        "http80" | "http" => TRANSPORT_ALPN_HTTP80,
+        _ => TRANSPORT_ALPN_WS_HTTP11,
+    };
+    TRANSPORT_ALPN_MODE.store(code, Ordering::Release);
+}
+
+#[inline]
+pub fn get_doh_mode_str() -> &'static str {
+    match DOH_MODE.load(Ordering::Acquire) {
+        DOH_MODE_SYSTEM_ONLY => "system_only",
+        DOH_MODE_YANDEX => "yandex",
+        DOH_MODE_COMSS => "comss",
+        DOH_MODE_ADGUARD => "adguard",
+        DOH_MODE_CLOUDFLARE_CLEAN => "cloudflare_clean",
+        _ => "auto",
+    }
+}
+
+#[inline]
+pub fn set_doh_mode_str(mode: &str) {
+    let code = match mode.trim().to_ascii_lowercase().as_str() {
+        "system" | "system_only" => DOH_MODE_SYSTEM_ONLY,
+        "yandex" => DOH_MODE_YANDEX,
+        "comss" => DOH_MODE_COMSS,
+        "adguard" => DOH_MODE_ADGUARD,
+        "cloudflare" | "cloudflare_clean" => DOH_MODE_CLOUDFLARE_CLEAN,
+        _ => DOH_MODE_AUTO,
+    };
+    DOH_MODE.store(code, Ordering::Release);
+}
+
+pub fn get_last_doh_provider() -> String {
+    LAST_DOH_PROVIDER.read().clone()
+}
+
+pub fn set_last_doh_provider(provider: &str) {
+    *LAST_DOH_PROVIDER.write() = provider.trim().to_string();
+}
+
+#[inline]
+pub fn get_tcp_mss_bytes() -> i32 {
+    TCP_MSS_BYTES.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_tcp_mss_bytes(mss: i32) {
+    let norm = if mss < 0 {
+        -1
+    } else if mss == 0 {
+        0
+    } else {
+        mss.clamp(536, 1460)
+    };
+    TCP_MSS_BYTES.store(norm, Ordering::Release);
+}
+
+#[inline]
+pub fn effective_pool_reuse_max_age_secs() -> i64 {
+    let override_secs = ZOMBIE_POOL_MAX_AGE_SECS.load(Ordering::Acquire);
+    if override_secs > 0 {
+        override_secs as i64
+    } else {
+        WS_POOL_REUSE_MAX_AGE as i64
+    }
+}
+
+#[inline]
+pub fn set_zombie_pool_max_age_secs(secs: u64) {
+    let norm = if secs == 0 { 0 } else { secs.clamp(10, 300) };
+    ZOMBIE_POOL_MAX_AGE_SECS.store(norm, Ordering::Release);
+}
 
 #[inline]
 pub fn is_tls_split_all_domains_enabled() -> bool {

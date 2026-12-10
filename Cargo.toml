@@ -10,8 +10,16 @@ name = "mirrlyengine"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
+default = ["bench-runner"]
+bench-runner = []
+bench-cli = ["bench-runner"]
 heartbeat-test-utils = []
 jni = []
+
+[[bin]]
+name = "mirrlybench"
+path = "src/bin/mirrlybench.rs"
+required-features = ["bench-cli"]
 
 [dependencies]
 tokio = { version = "1.40", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
@@ -37,6 +45,10 @@ parking_lot = "0.12"
 socket2 = { version = "0.5", features = ["all"] }
 libc = "0.2"
 url = "2.5"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+h2 = "0.4"
+http = "1"
 
 [profile.dev]
 debug = "line-tables-only"

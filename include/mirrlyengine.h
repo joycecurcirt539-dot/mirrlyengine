@@ -190,7 +190,8 @@ void SetSocks5UplinkMode(int mode);
 int GetSocks5UplinkMode(void);
 
 /* -------------------------------------------------------------------------- */
-/* Media Rescue & Anti-Block Recovery Settings (Opt-in, default 0)            */
+/* Media Rescue & Anti-Block Recovery Settings                                */
+/* Defaults: split/fallback/safe-handshake/cdn-stripe = 1, gateway = 0       */
 /* -------------------------------------------------------------------------- */
 
 /** [Flowseal CDN + Cloudflare Worker] Splits TLS ClientHello SNI on all domains. */
@@ -236,6 +237,43 @@ char* GetTlsObservabilityStatusJson(void);
 char* PingHost(const char* host, int port, int timeout_ms);
 char* PingWorker(const char* domain, int timeout_ms);
 char* ProbeTransportHealth(int mode, const char* domain, int timeout_ms);
+
+/* -------------------------------------------------------------------------- */
+/* Isolated Engine Benchmark Suite (Free status string via FreeString)        */
+/* -------------------------------------------------------------------------- */
+
+int StartEngineBenchmark(const char* config_json);
+char* GetEngineBenchmarkStatusJson(void);
+int StopEngineBenchmark(void);
+
+/* -------------------------------------------------------------------------- */
+/* Smart Auto-Pilot Calibration Engine (Free status string via FreeString)    */
+/* -------------------------------------------------------------------------- */
+
+void SetAutoPilotEnabled(int enabled);
+int IsAutoPilotEnabled(void);
+int StartAutoCalibration(const char* network_key, const char* local_mode, int force_recalibrate, int timeout_ms);
+void CancelAutoCalibration(void);
+char* GetAutoCalibrationStatusJson(void);
+void ResetAutoCalibrationCache(void);
+
+/* Extended DPI / MSS / DoH / Zombie Pool C-ABI Knobs */
+void SetTlsSplitOptions(const char* mode, int delay_ms, int record_fragment);
+void SetTcpMss(int mss_bytes);
+int GetTcpMss(void);
+void SetDohMode(const char* mode);
+/** Caller must free returned string via FreeString(). */
+char* GetDohMode(void);
+void SetZombiePoolMaxAgeSecs(int secs);
+void SetBatteryQoSLevel(int level);
+int GetBatteryQoSLevel(void);
+void SetDevicePowerTelemetry(
+    int thermal_status,
+    int temp_tenths_c,
+    int current_ma,
+    int heat_rate_tenths_per_min,
+    int is_charging
+);
 
 /** Frees any string allocated and returned by mirrlyengine Get, Ping, or Probe functions. */
 void FreeString(char* ptr);

@@ -9,9 +9,12 @@ use mirrlyengine::{
     GetStatsJson, GetTlsFingerprintProfile, GetUsefulRxSliJson, IsSocks5Optimistic, IsTlsEnabled,
     IsTlsRecordPaddingEnabled, PingHost, PingWorker, SetLogCallback, SetMaxSocketBufferCeiling,
     SetNetworkProfileJson, SetRuntimeWorkerThreads, SetSecret, SetSocketBufferSizes,
-    SetSocks5Auth, SetSocks5Optimistic, SetTcpNoDelay, SetTlsEnabled, SetTlsFingerprintProfile,
-    SetTlsRecordPaddingEnabled, StartProxy, StartSocks5Proxy, StopMtprotoProxy, StopProxy,
-    StopSocks5Proxy,
+    SetSocks5Auth, SetSocks5Optimistic, SetTcpMss, SetTcpNoDelay, SetTlsEnabled,
+    SetTlsFingerprintProfile, SetTlsRecordPaddingEnabled, SetTlsSplitOptions, SetDohMode,
+    SetZombiePoolMaxAgeSecs, StartProxy, StartSocks5Proxy, StopMtprotoProxy, StopProxy,
+    StopSocks5Proxy, SetAutoPilotEnabled, IsAutoPilotEnabled, StartAutoCalibration,
+    CancelAutoCalibration, GetAutoCalibrationStatusJson, ResetAutoCalibrationCache, GetTcpMss,
+    GetDohMode, SetBatteryQoSLevel, GetBatteryQoSLevel, SetDevicePowerTelemetry,
 };
 use parking_lot::Mutex;
 use std::ffi::{CStr, CString};
@@ -199,10 +202,8 @@ fn default_network_profile_is_ready_without_android_observer() {
     assert!(profile.validated);
     assert!(!profile.suspended);
     assert_eq!(profile.power_mode, "ACTIVE");
-    #[cfg(not(target_os = "android"))]
     assert_eq!(profile.ip_family_preference, "DUAL_STACK");
-    #[cfg(target_os = "android")]
-    assert_eq!(profile.ip_family_preference, "IPV4_ONLY");
+    assert_eq!(profile.websocket_keep_alive_seconds, 60);
 }
 
 #[test]
@@ -387,7 +388,7 @@ fn useful_sli_json_and_last_start_error_and_probers_work_cross_platform() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn tcp_nodelay_defaults_to_false_and_toggles_across_client_sock_and_outbound_sockets() {
+async fn tcp_nodelay_defaults_to_true_and_toggles_across_client_sock_and_outbound_sockets() {
     let _lock = FFI_TEST_LOCK.lock();
     struct RestoreNoDelay(bool);
     impl Drop for RestoreNoDelay {
@@ -395,7 +396,9 @@ async fn tcp_nodelay_defaults_to_false_and_toggles_across_client_sock_and_outbou
             SetTcpNoDelay(if self.0 { 1 } else { 0 });
         }
     }
-    let _restore = RestoreNoDelay(TCP_NODELAY.load(Ordering::Relaxed));
+    let initial_nodelay = TCP_NODELAY.load(Ordering::Relaxed);
+    assert!(initial_nodelay, "TCP_NODELAY should default to true");
+    let _restore = RestoreNoDelay(initial_nodelay);
 
     SetTcpNoDelay(0);
     assert!(!TCP_NODELAY.load(Ordering::Relaxed));
@@ -749,4 +752,71 @@ async fn protect_socket_callback_failure_aborts_connect_and_probers() {
             .await
             .is_err()
     );
+}
+
+#[test]
+fn autopilot_ffi_toggle_status_and_reset_roundtrip() {
+    let _lock = FFI_TEST_LOCK.lock();
+    struct RestoreAutoPilot(bool);
+    impl Drop for RestoreAutoPilot {
+        fn drop(&mut self) {
+            CancelAutoCalibration();
+            SetAutoPilotEnabled(i32::from(self.0));
+        }
+    }
+    let _restore = RestoreAutoPilot(IsAutoPilotEnabled() != 0);
+
+    SetAutoPilotEnabled(0);
+    assert_eq!(IsAutoPilotEnabled(), 0);
+
+    let key = CString::new("ffi-test-net").unwrap();
+    let mode = CString::new("socks5").unwrap();
+    let disabled_rc = unsafe { StartAutoCalibration(key.as_ptr(), mode.as_ptr(), 0, 3000) };
+    assert_eq!(disabled_rc, -1, "disabled autopilot must return -1");
+
+    SetAutoPilotEnabled(1);
+    assert_eq!(IsAutoPilotEnabled(), 1);
+    ResetAutoCalibrationCache();
+
+    let status_ptr = GetAutoCalibrationStatusJson();
+    assert!(!status_ptr.is_null());
+    let status_json = unsafe { CStr::from_ptr(status_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { FreeString(status_ptr) };
+    let val: serde_json::Value = serde_json::from_str(&status_json).expect("valid status JSON");
+    assert_eq!(val["enabled"], true);
+
+    CancelAutoCalibration();
+
+    let split_mode = CString::new("multisplit").unwrap();
+    unsafe { SetTlsSplitOptions(split_mode.as_ptr(), 15, 1) };
+    SetTcpMss(1360);
+    assert_eq!(GetTcpMss(), 1360);
+    SetTcpMss(0);
+    assert_eq!(GetTcpMss(), 0);
+    let doh_mode = CString::new("yandex").unwrap();
+    unsafe { SetDohMode(doh_mode.as_ptr()) };
+    let got_doh = GetDohMode();
+    let got_doh_str = unsafe { CStr::from_ptr(got_doh) }.to_string_lossy().into_owned();
+    unsafe { FreeString(got_doh) };
+    assert_eq!(got_doh_str, "yandex");
+    let doh_auto = CString::new("auto").unwrap();
+    unsafe { SetDohMode(doh_auto.as_ptr()) };
+    SetZombiePoolMaxAgeSecs(22);
+    SetZombiePoolMaxAgeSecs(0);
+
+    let prev_qos = GetBatteryQoSLevel();
+    SetBatteryQoSLevel(2);
+    assert_eq!(GetBatteryQoSLevel(), 2);
+    SetDevicePowerTelemetry(3, 425, 1550, 28, 0);
+    let telem = mirrlyengine::config::get_device_power_telemetry();
+    assert_eq!(telem.thermal_status, 3);
+    assert_eq!(telem.temp_tenths_c, 425);
+    assert_eq!(telem.current_now_ma, 1550);
+    assert_eq!(telem.heat_rate_tenths_per_min, 28);
+    assert!(!telem.is_charging);
+    assert!(mirrlyengine::config::max_socket_buffer() <= 128 * 1024);
+    assert_eq!(mirrlyengine::config::adaptive_parallel_socket_limit(), 1);
+    SetBatteryQoSLevel(prev_qos);
 }

@@ -1,8 +1,12 @@
 #[macro_use]
 pub mod config;
+pub mod autopilot;
 pub mod balancer;
+#[cfg(feature = "bench-runner")]
+pub mod bench;
 pub mod budget;
 pub mod bridge;
+pub mod cf_h2;
 pub mod cfproxy;
 pub mod crypto;
 pub mod faketls;
@@ -595,6 +599,7 @@ pub(crate) fn reset_network_sockets_for_reason(reason: &str) {
     balancer::BALANCER.write().reset_ranking();
     node_independence::NODE_INDEPENDENCE_TRACKER.write().reset();
     socks5::clear_socks5_warm_pool();
+    cf_h2::clear_pool();
     cfproxy::clear_doh_cache();
 
     let screen_on = config::is_screen_on();
@@ -657,47 +662,29 @@ pub(crate) fn reset_network_routing_for_reason_if_current(
 }
 
 /// Enter offline dormancy without launching DNS, CDN races or pool warmup.
-/// A later ResetNetworkSockets performs the single recovery cycle.
+/// Drains idle pooled sockets while letting active bridges complete or fail cleanly on I/O errors.
+/// A later ResetNetworkSockets performs the single recovery cycle if sockets actually stalled.
 #[no_mangle]
 pub extern "C" fn SuspendNetworkSockets() {
     {
         let guard = mtproto_state_cell().lock();
         if let Some(ref state) = *guard {
-            crate::linfo!("SuspendNetworkSockets: cancelling MTProto sessions without reconnect work");
-            let old_token = {
-                let mut lock = state.cancel_sessions.write();
-                let old = lock.clone();
-                *lock = state.cancel_tasks.child_token();
-                old
-            };
-            old_token.cancel();
+            crate::linfo!("SuspendNetworkSockets: resetting idle MTProto pool while preserving active transfers");
             let pool = state.pool.clone();
             runtime().spawn(async move {
                 pool.reset().await;
             });
         }
     }
-    {
-        let guard = socks5_state_cell().lock();
-        if let Some(ref state) = *guard {
-            crate::linfo!("SuspendNetworkSockets: cancelling SOCKS5 sessions without reconnect work");
-            let old_token = {
-                let mut lock = state.cancel_sessions.write();
-                let old = lock.clone();
-                *lock = state.cancel_tasks.child_token();
-                old
-            };
-            old_token.cancel();
-        }
-    }
     socks5::clear_socks5_warm_pool();
+    cf_h2::clear_pool();
 }
 
 /// Add missing idle MTProto sockets without rotating the session token or
 /// closing established bridges. Also primes SOCKS5 warm pool if SOCKS5 has recent traffic.
 #[no_mangle]
 pub extern "C" fn WarmupWsPool() {
-    if !config::is_screen_on() || network_profile::is_network_offline() {
+    if !config::is_screen_on() || network_profile::is_network_offline() || config::get_battery_qos_level() >= 2 {
         return;
     }
     {
@@ -1617,6 +1604,168 @@ pub unsafe extern "C" fn ProbeTransportHealth(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn StartEngineBenchmark(c_config_json: *const c_char) -> c_int {
+    init_crypto_and_panic_hook();
+    #[cfg(feature = "bench-runner")]
+    {
+        let cfg_json = cstr_to_string(c_config_json);
+        bench::start_benchmark_from_json(&cfg_json)
+    }
+    #[cfg(not(feature = "bench-runner"))]
+    {
+        let _ = c_config_json;
+        -1
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn GetEngineBenchmarkStatusJson() -> *mut c_char {
+    #[cfg(feature = "bench-runner")]
+    {
+        let json = bench::get_status_json();
+        CString::new(json).unwrap_or_default().into_raw()
+    }
+    #[cfg(not(feature = "bench-runner"))]
+    {
+        CString::new(r#"{"state":"disabled"}"#)
+            .unwrap_or_default()
+            .into_raw()
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn StopEngineBenchmark() -> c_int {
+    #[cfg(feature = "bench-runner")]
+    {
+        bench::stop_benchmark()
+    }
+    #[cfg(not(feature = "bench-runner"))]
+    {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn SetAutoPilotEnabled(enabled: c_int) {
+    autopilot::set_auto_pilot_enabled(enabled != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn IsAutoPilotEnabled() -> c_int {
+    i32::from(autopilot::is_auto_pilot_enabled())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn StartAutoCalibration(
+    c_network_key: *const c_char,
+    c_local_mode: *const c_char,
+    force_recalibrate: c_int,
+    timeout_ms: c_int,
+) -> c_int {
+    init_crypto_and_panic_hook();
+    let network_key = cstr_to_string(c_network_key);
+    let local_mode = cstr_to_string(c_local_mode);
+    let effective_timeout = if timeout_ms <= 0 {
+        autopilot::DEFAULT_CALIBRATION_TIMEOUT_MS
+    } else {
+        timeout_ms as u64
+    };
+    let rt = runtime();
+    autopilot::start_auto_calibration(
+        rt.handle(),
+        &network_key,
+        &local_mode,
+        force_recalibrate != 0,
+        effective_timeout,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn CancelAutoCalibration() {
+    autopilot::cancel_auto_calibration();
+}
+
+#[no_mangle]
+pub extern "C" fn GetAutoCalibrationStatusJson() -> *mut c_char {
+    let json = autopilot::get_auto_calibration_status_json();
+    CString::new(json).unwrap_or_default().into_raw()
+}
+
+#[no_mangle]
+pub extern "C" fn ResetAutoCalibrationCache() {
+    autopilot::reset_calibration_cache();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn SetTlsSplitOptions(
+    c_mode: *const c_char,
+    delay_ms: c_int,
+    record_fragment: c_int,
+) {
+    let mode = cstr_to_string(c_mode);
+    if !mode.trim().is_empty() {
+        config::set_tls_split_mode_str(&mode);
+    }
+    config::set_tls_split_delay_ms(delay_ms.max(0) as u64);
+    config::set_tls_record_fragment_enabled(record_fragment != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn SetTcpMss(mss_bytes: c_int) {
+    config::set_tcp_mss_bytes(mss_bytes);
+}
+
+#[no_mangle]
+pub extern "C" fn GetTcpMss() -> c_int {
+    config::get_tcp_mss_bytes()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn SetDohMode(c_mode: *const c_char) {
+    let mode = cstr_to_string(c_mode);
+    config::set_doh_mode_str(&mode);
+}
+
+#[no_mangle]
+pub extern "C" fn GetDohMode() -> *mut c_char {
+    CString::new(config::get_doh_mode_str())
+        .unwrap_or_default()
+        .into_raw()
+}
+
+#[no_mangle]
+pub extern "C" fn SetZombiePoolMaxAgeSecs(secs: c_int) {
+    config::set_zombie_pool_max_age_secs(secs.max(0) as u64);
+}
+
+#[no_mangle]
+pub extern "C" fn SetBatteryQoSLevel(level: c_int) {
+    config::set_battery_qos_level(level);
+}
+
+#[no_mangle]
+pub extern "C" fn GetBatteryQoSLevel() -> c_int {
+    config::get_battery_qos_level() as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn SetDevicePowerTelemetry(
+    thermal_status: c_int,
+    temp_tenths_c: c_int,
+    current_ma: c_int,
+    heat_rate_tenths_per_min: c_int,
+    is_charging: c_int,
+) {
+    config::set_device_power_telemetry(
+        thermal_status,
+        temp_tenths_c,
+        current_ma,
+        heat_rate_tenths_per_min,
+        is_charging != 0,
+    );
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn FreeString(p: *mut c_char) {
     if !p.is_null() {
         let _ = CString::from_raw(p);
@@ -2107,6 +2256,270 @@ mod jni_bridge {
         _class: JClass,
     ) -> JBoolean {
         if IsMediaCdnStripeEnabled() != 0 { 1 } else { 0 }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeStartBenchmark(
+        env: JNIEnv,
+        _class: JClass,
+        j_config_json: JString,
+    ) -> JInt {
+        let cfg = jni_get_string(env, j_config_json);
+        let c_cfg = std::ffi::CString::new(cfg).unwrap_or_default();
+        StartEngineBenchmark(c_cfg.as_ptr())
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeGetBenchmarkStatusJson(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> JString {
+        let ptr = GetEngineBenchmarkStatusJson();
+        if ptr.is_null() {
+            return jni_new_string(env, "{}");
+        }
+        let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        FreeString(ptr);
+        jni_new_string(env, &s)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeStopBenchmark(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        let _ = StopEngineBenchmark();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetAutoPilotEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: JBoolean,
+    ) {
+        SetAutoPilotEnabled(if enabled != 0 { 1 } else { 0 });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeIsAutoPilotEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+    ) -> JBoolean {
+        if IsAutoPilotEnabled() != 0 { 1 } else { 0 }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeStartAutoCalibration(
+        env: JNIEnv,
+        _class: JClass,
+        j_network_key: JString,
+        j_local_mode: JString,
+        force_recalibrate: JBoolean,
+        timeout_ms: JInt,
+    ) -> JInt {
+        let key = jni_get_string(env, j_network_key);
+        let mode = jni_get_string(env, j_local_mode);
+        let c_key = std::ffi::CString::new(key).unwrap_or_default();
+        let c_mode = std::ffi::CString::new(mode).unwrap_or_default();
+        StartAutoCalibration(
+            c_key.as_ptr(),
+            c_mode.as_ptr(),
+            if force_recalibrate != 0 { 1 } else { 0 },
+            timeout_ms,
+        )
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeCancelAutoCalibration(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        CancelAutoCalibration();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeGetAutoCalibrationStatusJson(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> JString {
+        let ptr = GetAutoCalibrationStatusJson();
+        if ptr.is_null() {
+            return jni_new_string(env, "{}");
+        }
+        let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        FreeString(ptr);
+        jni_new_string(env, &s)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeResetAutoCalibrationCache(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        ResetAutoCalibrationCache();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetCfProxyCacheDir(
+        env: JNIEnv,
+        _class: JClass,
+        j_cache_dir: JString,
+    ) {
+        let dir = jni_get_string(env, j_cache_dir);
+        let c_dir = std::ffi::CString::new(dir).unwrap_or_default();
+        SetCfProxyCacheDir(c_dir.as_ptr());
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetPoolSize(
+        _env: JNIEnv,
+        _class: JClass,
+        size: JInt,
+    ) -> JInt {
+        SetPoolSize(size)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetSocketBufferSizes(
+        _env: JNIEnv,
+        _class: JClass,
+        recv_size: JInt,
+        send_size: JInt,
+    ) -> JInt {
+        SetSocketBufferSizes(recv_size, send_size)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetMaxSocketBufferCeiling(
+        _env: JNIEnv,
+        _class: JClass,
+        ceiling: JInt,
+    ) -> JInt {
+        SetMaxSocketBufferCeiling(ceiling)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetTcpNoDelay(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: JBoolean,
+    ) {
+        SetTcpNoDelay(if enabled != 0 { 1 } else { 0 });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetTlsRecordPaddingEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: JBoolean,
+    ) {
+        SetTlsRecordPaddingEnabled(if enabled != 0 { 1 } else { 0 });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetDialThrottlingEnabled(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: JBoolean,
+    ) {
+        SetDialThrottlingEnabled(if enabled != 0 { 1 } else { 0 });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetSocks5Optimistic(
+        _env: JNIEnv,
+        _class: JClass,
+        enabled: JBoolean,
+    ) {
+        SetSocks5Optimistic(if enabled != 0 { 1 } else { 0 });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetSocks5UplinkMode(
+        _env: JNIEnv,
+        _class: JClass,
+        mode: JInt,
+    ) {
+        SetSocks5UplinkMode(mode);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetRuntimeWorkerThreads(
+        _env: JNIEnv,
+        _class: JClass,
+        threads: JInt,
+    ) -> JInt {
+        SetRuntimeWorkerThreads(threads)
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetTlsSplitOptions(
+        env: JNIEnv,
+        _class: JClass,
+        j_mode: JString,
+        delay_ms: JInt,
+        record_fragment: JBoolean,
+    ) {
+        let mode = jni_get_string(env, j_mode);
+        let c_mode = std::ffi::CString::new(mode).unwrap_or_default();
+        SetTlsSplitOptions(c_mode.as_ptr(), delay_ms, if record_fragment != 0 { 1 } else { 0 });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetTcpMss(
+        _env: JNIEnv,
+        _class: JClass,
+        mss_bytes: JInt,
+    ) {
+        SetTcpMss(mss_bytes);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetDohMode(
+        env: JNIEnv,
+        _class: JClass,
+        j_mode: JString,
+    ) {
+        let mode = jni_get_string(env, j_mode);
+        let c_mode = std::ffi::CString::new(mode).unwrap_or_default();
+        SetDohMode(c_mode.as_ptr());
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetZombiePoolMaxAgeSecs(
+        _env: JNIEnv,
+        _class: JClass,
+        secs: JInt,
+    ) {
+        SetZombiePoolMaxAgeSecs(secs);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetBatteryQoSLevel(
+        _env: JNIEnv,
+        _class: JClass,
+        level: JInt,
+    ) {
+        SetBatteryQoSLevel(level);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_org_telegram_messenger_mirrly_MirrlyEngineController_nativeSetDevicePowerTelemetry(
+        _env: JNIEnv,
+        _class: JClass,
+        thermal_status: JInt,
+        temp_tenths_c: JInt,
+        current_ma: JInt,
+        heat_rate_tenths_per_min: JInt,
+        is_charging: JBoolean,
+    ) {
+        SetDevicePowerTelemetry(
+            thermal_status,
+            temp_tenths_c,
+            current_ma,
+            heat_rate_tenths_per_min,
+            if is_charging != 0 { 1 } else { 0 },
+        );
     }
 
     #[cfg(test)]

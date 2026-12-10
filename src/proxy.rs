@@ -82,7 +82,7 @@ impl SlotState {
                 _ => true,
             };
             let age = now - entry.created;
-            if !entry.ws.is_closed() && age >= 0 && age < max_age_secs && domain_match {
+            if age >= 0 && age < max_age_secs && domain_match && entry.ws.is_idle_alive() {
                 return Some((entry.ws, entry.domain));
             } else {
                 let ws = entry.ws;
@@ -212,14 +212,22 @@ impl WsPool {
     }
 
     pub fn target_size(&self, slot: DcSlot) -> usize {
+        let qos = crate::config::get_battery_qos_level();
         let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
         let is_dc2_chat = slot.dc == 2 && slot.is_media == 0;
         let is_dc2_media = slot.dc == 2 && slot.is_media == 1;
-        if is_mobile {
+        if qos >= 2 {
+            // Severe thermal/battery QoS: eliminate background warm sockets for undemanded/media slots
+            if self.is_slot_demanded(slot) || is_dc2_chat {
+                1
+            } else {
+                0
+            }
+        } else if is_mobile {
             // Cellular profile:
             // DC2 chat has baseline target 1 for 0 ms pre-warm before first Telegram request.
             // DC2 media also gets 1 standby socket to eliminate cold dials when sending photos/voice/stickers.
-            if self.is_slot_demanded(slot) || is_dc2_chat || is_dc2_media {
+            if self.is_slot_demanded(slot) || (qos == 0 && (is_dc2_chat || is_dc2_media)) || (qos == 1 && is_dc2_chat) {
                 1
             } else {
                 0
@@ -876,13 +884,10 @@ impl WsPool {
 }
 
 fn is_pool_entry_usable(e: &PoolEntry, now: i64) -> bool {
-    if e.ws.is_closed() {
+    if now - e.created > crate::config::effective_pool_reuse_max_age_secs() {
         return false;
     }
-    if now - e.created > WS_POOL_REUSE_MAX_AGE as i64 {
-        return false;
-    }
-    true
+    e.ws.is_idle_alive()
 }
 
 // ---------------------------------------------------------------------------
@@ -906,6 +911,50 @@ pub fn is_http_transport(data: &[u8]) -> bool {
 pub async fn bridge_ws(
     conn: TcpStream,
     ws: Arc<RawWebSocket>,
+    label: String,
+    dc: i32,
+    dst: String,
+    port: u16,
+    is_media: bool,
+    splitter: MsgSplitter,
+    clt_dec: TrackedStream,
+    clt_enc: TrackedStream,
+    tg_enc: TrackedStream,
+    tg_dec: TrackedStream,
+    is_faketls: bool,
+    initial_clt_data: Vec<u8>,
+    cancel_token: CancellationToken,
+    pool: Arc<WsPool>,
+    is_worker: bool,
+) {
+    bridge_ws_isolated(
+        conn,
+        ws,
+        label,
+        dc,
+        dst,
+        port,
+        is_media,
+        splitter,
+        clt_dec,
+        clt_enc,
+        tg_enc,
+        tg_dec,
+        is_faketls,
+        initial_clt_data,
+        cancel_token,
+        pool,
+        is_worker,
+        &STATS,
+        true,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn bridge_ws_isolated(
+    conn: TcpStream,
+    ws: Arc<RawWebSocket>,
     _label: String,
     dc: i32,
     dst: String,
@@ -921,6 +970,8 @@ pub async fn bridge_ws(
     cancel_token: CancellationToken,
     pool: Arc<WsPool>,
     is_worker: bool,
+    stats: &Stats,
+    record_global_telemetry: bool,
 ) {
     let cancel = cancel_token.child_token();
     let _bridge_guard = cancel.clone().drop_guard();
@@ -946,14 +997,14 @@ pub async fn bridge_ws(
         // 1. If there were extra bytes in the initial TLS application record, process them first
         if !initial_clt_data.is_empty() {
             let n = initial_clt_data.len();
-            STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-            STATS.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+            stats.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+            stats.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
 
             if is_worker {
                 let mut chunk = initial_clt_data;
                 clt_dec.xor(&mut chunk);
                 tg_enc.xor(&mut chunk);
-                if !matches!(crate::bridge::bounded_io(ws_up.send_batch(&[chunk]), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(()))) {
+                if !matches!(crate::bridge::bounded_io(ws_up.send_chunked(&chunk, WS_BRIDGE_CHUNK_SIZE), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(()))) {
                     cancel_up.cancel();
                     return;
                 }
@@ -981,8 +1032,8 @@ pub async fn bridge_ws(
                     Ok(Ok(n)) => n,
                 };
                 activity_up.touch();
-                STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-                STATS.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                stats.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                stats.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
                 clt_dec.xor(&mut buf[..n]);
                 tg_enc.xor(&mut buf[..n]);
                 if !matches!(crate::bridge::bounded_io(ws_up.send(&buf[..n]), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(()))) {
@@ -1000,13 +1051,13 @@ pub async fn bridge_ws(
                 };
                 activity_up.touch();
                 let n = chunk_data.len();
-                STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-                STATS.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                stats.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                stats.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
                 if is_worker {
                     // WsFraming::Tunnel: Cloudflare Worker is a streaming TCP tunnel, not an MTProto packet parser.
                     clt_dec.xor(&mut chunk_data);
                     tg_enc.xor(&mut chunk_data);
-                    if !matches!(crate::bridge::bounded_io(ws_up.send(&chunk_data), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(()))) {
+                    if !matches!(crate::bridge::bounded_io(ws_up.send_chunked(&chunk_data, WS_BRIDGE_CHUNK_SIZE), &cancel_up, BRIDGE_WRITE_TIMEOUT).await, Ok(Ok(()))) {
                         break;
                     }
                 } else {
@@ -1031,8 +1082,8 @@ pub async fn bridge_ws(
                     Ok(Ok(n)) => n,
                 };
                 activity_up.touch();
-                STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-                STATS.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                stats.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                stats.mtproto_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
                 splitter.process_in_place_into(
                     &mut buf[..n],
                     &mut clt_dec,
@@ -1058,6 +1109,7 @@ pub async fn bridge_ws(
             }
         }
 
+        let _ = crate::bridge::bounded_io(ws_up.send_close_frame(), &cancel_up, Duration::from_secs(5)).await;
         activity_up.upload_eof();
     };
 
@@ -1083,17 +1135,19 @@ pub async fn bridge_ws(
             activity.touch();
             let n = data.len();
             bytes_before_stall = bytes_before_stall.saturating_add(n as u64);
-            STATS.bytes_down.fetch_add(n as i64, Ordering::Relaxed);
-            STATS.mtproto_bytes_down.fetch_add(n as i64, Ordering::Relaxed);
+            stats.bytes_down.fetch_add(n as i64, Ordering::Relaxed);
+            stats.mtproto_bytes_down.fetch_add(n as i64, Ordering::Relaxed);
             if first_rx && n > 0 {
                 first_rx = false;
-                pool_down.record_useful_rx(dc, is_media);
-                crate::balancer::BALANCER.write().record_useful_success(
-                    cur_gen,
-                    dc,
-                    is_media,
-                    &base_domain,
-                );
+                if record_global_telemetry {
+                    pool_down.record_useful_rx(dc, is_media);
+                    crate::balancer::BALANCER.write().record_useful_success(
+                        cur_gen,
+                        dc,
+                        is_media,
+                        &base_domain,
+                    );
+                }
             }
 
             tg_dec.xor(&mut data);
@@ -1115,24 +1169,29 @@ pub async fn bridge_ws(
                 data = Vec::with_capacity(64 * 1024);
             }
         }
-        if first_rx {
-            crate::balancer::BALANCER.write().record_failure(
-                cur_gen,
-                dc,
-                is_media,
-                &base_domain,
-            );
-            crate::node_independence::NODE_INDEPENDENCE_TRACKER
-                .write()
-                .record_node_stall(&base_domain, 0);
-        } else if !cancel_down.is_cancelled() && bytes_before_stall < 65536 {
-            crate::node_independence::NODE_INDEPENDENCE_TRACKER
-                .write()
-                .record_node_stall(&base_domain, bytes_before_stall);
-        } else {
-            crate::node_independence::NODE_INDEPENDENCE_TRACKER
-                .write()
-                .record_node_bytes_transferred(&base_domain, bytes_before_stall);
+        if record_global_telemetry {
+            if first_rx {
+                crate::balancer::BALANCER.write().record_failure(
+                    cur_gen,
+                    dc,
+                    is_media,
+                    &base_domain,
+                );
+                crate::node_independence::NODE_INDEPENDENCE_TRACKER
+                    .write()
+                    .record_node_stall(&base_domain, 0);
+            } else if !cancel_down.is_cancelled() && bytes_before_stall < 65536 {
+                crate::node_independence::NODE_INDEPENDENCE_TRACKER
+                    .write()
+                    .record_node_stall(&base_domain, bytes_before_stall);
+                if (8 * 1024..=24 * 1024).contains(&bytes_before_stall) {
+                    crate::autopilot::record_runtime_stall(bytes_before_stall);
+                }
+            } else {
+                crate::node_independence::NODE_INDEPENDENCE_TRACKER
+                    .write()
+                    .record_node_bytes_transferred(&base_domain, bytes_before_stall);
+            }
         }
         cancel_down.cancel();
     };
@@ -1623,6 +1682,37 @@ pub async fn dispatch_mtproto_uplink(
     let use_cf = CFPROXY_ENABLED.load(Ordering::Relaxed);
 
     if use_cf {
+        let is_flowseal = CFPROXY.read().user_domain.trim().is_empty();
+        if is_flowseal && is_media && crate::ws::is_tls_enabled() {
+            if let Some((lane, chosen_domain)) =
+                crate::cf_h2::try_open_media_lane(dc, ProtoScope::Mtproto, &cancel_token).await
+            {
+                STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
+                ldebug!(
+                    " DC{}{} connected via H2 /api: {}",
+                    dc,
+                    media_tag(is_media),
+                    chosen_domain
+                );
+                crate::cf_h2::bridge_mtproto(
+                    conn,
+                    lane,
+                    &chosen_domain,
+                    dc,
+                    splitter.proto_type(),
+                    clt_dec,
+                    clt_enc,
+                    is_faketls,
+                    initial_clt_data,
+                    cancel_token,
+                    &STATS,
+                    pool.clone(),
+                )
+                .await;
+                return true;
+            }
+        }
+
         if let Some((ws, chosen_domain, is_worker)) =
             cfproxy_acquire_ws(pool, dc, is_media, &cancel_token).await
         {

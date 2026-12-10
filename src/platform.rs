@@ -146,14 +146,17 @@ pub(crate) fn configure_socket_platform(socket: &socket2::Socket) {
     }
 }
 
-/// Clamps TCP MSS to 1240 bytes only on Unix/Android targets when a constrained
-/// cellular/metered network profile is active. Desktop broadband links are never clamped.
+/// Clamps TCP MSS to 1240 bytes (or explicit Auto-Pilot `TCP_MSS_BYTES`) on Unix/Android targets.
+/// Desktop broadband links remain unclamped unless explicitly requested via `set_tcp_mss_bytes`.
 #[inline]
 pub(crate) fn apply_mobile_mss_clamp(socket: &socket2::Socket) {
     #[cfg(all(unix, not(target_os = "redox")))]
     {
         use std::sync::atomic::Ordering;
-        if crate::config::MOBILE_NETWORK.load(Ordering::Relaxed) {
+        let mss = crate::config::get_tcp_mss_bytes();
+        if mss > 0 {
+            let _ = socket.set_mss(mss as u32);
+        } else if mss == 0 && crate::config::MOBILE_NETWORK.load(Ordering::Relaxed) {
             let _ = socket.set_mss(1240);
         }
     }
@@ -201,11 +204,20 @@ pub(crate) fn bind_local_tcp(addr: &str) -> std::io::Result<(tokio::net::TcpList
 
 /// Returns the default `NetworkProfile.transport` for the host OS.
 pub(crate) fn default_transport() -> &'static str {
+    #[cfg(target_os = "android")]
+    {
+        "CELLULAR"
+    }
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         "ETHERNET"
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos"
+    )))]
     {
         "OTHER"
     }
@@ -213,18 +225,10 @@ pub(crate) fn default_transport() -> &'static str {
 
 /// Returns the default `NetworkProfile.ip_family_preference` for the host OS.
 ///
-/// Desktop and Apple targets default to `DUAL_STACK` (supporting IPv6-only/NAT64 networks
-/// while still prioritizing IPv4 first via `interleave_dual_stack_ips`); Android defaults to
-/// `IPV4_ONLY` unless configured via `SetNetworkProfileJson`.
+/// All platforms default to `DUAL_STACK` (supporting IPv6-only/NAT64 networks
+/// while still prioritizing IPv4/Happy Eyeballs via `interleave_dual_stack_ips`).
 pub(crate) fn default_ip_family_preference() -> &'static str {
-    #[cfg(target_os = "android")]
-    {
-        "IPV4_ONLY"
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        "DUAL_STACK"
-    }
+    "DUAL_STACK"
 }
 
 /// Returns the default `(min_threads, max_threads)` bounds for the Tokio runtime.

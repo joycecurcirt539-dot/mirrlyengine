@@ -114,6 +114,11 @@ impl MsgSplitter {
         }
     }
 
+    #[inline]
+    pub fn proto_type(&self) -> i32 {
+        self.proto_type
+    }
+
     /// Processes incoming encrypted chunk in-place from client socket:
     /// 1. Decrypts chunk with client decryptor (in-place, zero allocation).
     /// 2. Parses MTProto discrete packet frames directly from `chunk` when no partial remainder

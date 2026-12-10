@@ -240,7 +240,7 @@ impl DialBudgetManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench-runner"))]
     pub fn new_with_limits(est: usize, bg: usize) -> Self {
         Self {
             inner: Arc::new(DialBudgetInner {

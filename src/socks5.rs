@@ -515,6 +515,34 @@ async fn handle_socks5_telegram_client<F, Fut>(
         };
 
         if worker_enabled {
+            if is_flowseal && is_media && crate::ws::is_tls_enabled() {
+                if let Some(proto) = detected_proto {
+                    if let Some((lane, winner_domain)) =
+                        crate::cf_h2::try_open_media_lane(dc, ProtoScope::Socks5, &cancel).await
+                    {
+                        STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
+                        ldebug!(
+                            "SOCKS5 optimistic routing to H2 /api for DC{} (media): {}",
+                            dc,
+                            winner_domain
+                        );
+                        crate::cf_h2::bridge_socks5(
+                            client,
+                            lane,
+                            &winner_domain,
+                            dc,
+                            proto,
+                            init_head,
+                            initial_payload,
+                            cancel,
+                            &STATS,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+
             ldebug!(
                 "SOCKS5 routing to {} for DC{}{}: {}:{} (coalesced: {} bytes)",
                 uplink_name,
@@ -573,6 +601,120 @@ async fn handle_socks5_telegram_client<F, Fut>(
 
         let (worker_dst, effective_port) =
             resolve_socks5_telegram_destination(&target_host, target_port, Some(ws_dc), ws_is_media);
+
+        if worker_enabled && is_flowseal && ws_is_media && crate::ws::is_tls_enabled() {
+            if let Some((lane, winner_domain)) =
+                crate::cf_h2::try_open_media_lane(ws_dc, ProtoScope::Socks5, &cancel).await
+            {
+                if client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let Some(init_buf) = read_socks5_telegram_init(&mut client, &cancel).await else {
+                    return;
+                };
+                if crate::proxy::is_http_transport(&init_buf[..64]) {
+                    STATS.connections_http_reject.fetch_add(1, Ordering::Relaxed);
+                    STATS.socks5_errors.fetch_add(1, Ordering::Relaxed);
+                    ldebug!("SOCKS5 rejected HTTP transport on port {}", target_port);
+                    let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                    return;
+                }
+
+                let init_dc = dc_from_init(&init_buf[..64]);
+                let mut init_head = [0u8; 64];
+                init_head.copy_from_slice(&init_buf[..64]);
+                let initial_payload = if init_buf.len() > 64 {
+                    init_buf[64..].to_vec()
+                } else {
+                    Vec::new()
+                };
+
+                if let Some((idc, imedia, proto)) = init_dc {
+                    let effective_ws_dc = DC_OVERRIDES.get(&ws_dc).copied().unwrap_or(ws_dc);
+                    let effective_idc = DC_OVERRIDES.get(&idc).copied().unwrap_or(idc);
+                    if effective_idc == effective_ws_dc {
+                        STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
+                        ldebug!(
+                            "SOCKS5 non-optimistic DC{} (media) via H2 /api: {}",
+                            idc,
+                            winner_domain
+                        );
+                        crate::cf_h2::bridge_socks5(
+                            client,
+                            lane,
+                            &winner_domain,
+                            idc,
+                            proto,
+                            init_head,
+                            initial_payload,
+                            cancel,
+                            &STATS,
+                        )
+                        .await;
+                        return;
+                    }
+                    // Client handshake targeted a different DC than the pre-mapped IP: dial matching WS.
+                    let final_media = ws_is_media || imedia || idc == 4;
+                    let (dst, port) = resolve_socks5_telegram_destination(
+                        &target_host,
+                        target_port,
+                        Some(idc),
+                        final_media,
+                    );
+                    if let Some((ws, ws_dom)) =
+                        acquire_ws(idc, final_media, &dst, port, &init_buf, &cancel).await
+                    {
+                        STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
+                        STATS.connections_ws.fetch_add(1, Ordering::Relaxed);
+                        bridge_socks5_ws(
+                            client,
+                            Arc::new(ws),
+                            idc,
+                            final_media,
+                            &ws_dom,
+                            cancel,
+                            Some(proto),
+                            initial_payload,
+                            Some(init_head),
+                            is_flowseal,
+                        )
+                        .await;
+                    }
+                    return;
+                } else {
+                    let (dst, port) = resolve_socks5_telegram_destination(
+                        &target_host,
+                        target_port,
+                        Some(ws_dc),
+                        ws_is_media,
+                    );
+                    if let Some((ws, ws_dom)) =
+                        acquire_ws(ws_dc, ws_is_media, &dst, port, &init_buf, &cancel).await
+                    {
+                        STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
+                        STATS.connections_ws.fetch_add(1, Ordering::Relaxed);
+                        bridge_socks5_ws(
+                            client,
+                            Arc::new(ws),
+                            ws_dc,
+                            ws_is_media,
+                            &ws_dom,
+                            cancel,
+                            None,
+                            initial_payload,
+                            Some(init_head),
+                            is_flowseal,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+            }
+        }
 
         let ws_opt = if worker_enabled {
             ldebug!(
@@ -902,7 +1044,7 @@ impl Socks5Slot {
     pub fn try_pop_fresh_any(&self, max_age: Duration) -> Option<(RawWebSocket, String)> {
         let mut q = self.queue.lock();
         while let Some(entry) = q.pop_front() {
-            if !entry.ws.is_closed() && entry.created.elapsed() < max_age {
+            if entry.created.elapsed() < max_age && entry.ws.is_idle_alive() {
                 return Some((entry.ws, entry.domain));
             } else {
                 spawn_task(async move {
@@ -917,9 +1059,9 @@ impl Socks5Slot {
     pub fn try_pop_fresh(&self, user_domain: &str, max_age: Duration) -> Option<RawWebSocket> {
         let mut q = self.queue.lock();
         while let Some(entry) = q.pop_front() {
-            if !entry.ws.is_closed()
-                && entry.created.elapsed() < max_age
+            if entry.created.elapsed() < max_age
                 && entry.domain == user_domain
+                && entry.ws.is_idle_alive()
             {
                 return Some(entry.ws);
             } else {
@@ -1400,11 +1542,13 @@ pub fn ensure_warm_pool_housekeeper(cancel: CancellationToken) {
                     let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
                     // Evict expired idle sockets without spawning background replacement dials;
                     // refills happen strictly on real client traffic demand.
-                    let max_idle = if !crate::config::is_screen_on() || is_mobile {
-                        Duration::from_secs(55)
+                    let base_idle_secs = if !crate::config::is_screen_on() || is_mobile {
+                        55u64
                     } else {
-                        Duration::from_secs(90)
+                        90u64
                     };
+                    let zombie_cap = crate::config::effective_pool_reuse_max_age_secs().max(10) as u64;
+                    let max_idle = Duration::from_secs(base_idle_secs.min(zombie_cap));
 
                     let pairs: Vec<(Socks5WarmKey, Arc<Socks5Slot>)> = {
                         let r = SOCKS5_WARM_SLOTS.read();
@@ -1417,7 +1561,7 @@ pub fn ensure_warm_pool_housekeeper(cancel: CancellationToken) {
                             let mut alive = VecDeque::new();
                             let mut dead = Vec::new();
                             while let Some(entry) = q.pop_front() {
-                                if entry.ws.is_closed() || entry.created.elapsed() > max_idle {
+                                if entry.created.elapsed() > max_idle || !entry.ws.is_idle_alive() {
                                     dead.push(entry);
                                 } else {
                                     alive.push_back(entry);
@@ -1437,6 +1581,26 @@ pub fn ensure_warm_pool_housekeeper(cancel: CancellationToken) {
             }
         }
     });
+}
+
+/// Immediately drains idle pre-warmed SOCKS5 sockets without cancelling active sessions.
+/// Invoked on mobile screen-off / zombie cleanup so CGNAT-evicted pipes are never handed out.
+pub fn scrub_idle_warm_pool() {
+    let pairs: Vec<(Socks5WarmKey, Arc<Socks5Slot>)> = {
+        let r = SOCKS5_WARM_SLOTS.read();
+        r.iter().map(|(k, v)| (*k, v.clone())).collect()
+    };
+    for (_key, slot) in pairs {
+        let drained: Vec<Socks5WarmEntry> = {
+            let mut q = slot.queue.lock();
+            q.drain(..).collect()
+        };
+        for entry in drained {
+            spawn_task(async move {
+                let _ = entry.ws.close().await;
+            });
+        }
+    }
 }
 
 pub async fn socks5_acquire_upstream_ws(
@@ -1475,17 +1639,27 @@ pub async fn socks5_acquire_upstream_ws(
 
         let is_mobile = MOBILE_NETWORK.load(Ordering::Relaxed);
         let max_age = if is_mobile { Duration::from_secs(55) } else { Duration::from_secs(90) };
-        let warm_opt = slot.try_pop_fresh_any(max_age);
+        async fn write_flowseal_init(
+            ws: &RawWebSocket,
+            init: &[u8],
+            effective_dc: i32,
+            is_media: bool,
+        ) -> Result<(), WsError> {
+            if init.is_empty() {
+                return Ok(());
+            }
+            if init.len() >= 64 {
+                // Frame 1: Exactly 64 bytes of Obfuscated2 handshake
+                // In Flowseal Anycast CDN, negative DC is strictly required to route to Media servers.
+                let target_dc = if is_media { -effective_dc } else { effective_dc };
+                let patched_init_head = patch_init_dc(&init[..64], target_dc);
+                ws.send(&patched_init_head).await
+            } else {
+                ws.send(init).await
+            }
+        }
 
-        let (ws, winner_domain) = if let Some((ws, domain)) = warm_opt {
-            ldebug!(
-                "SOCKS5 Flowseal warm pool ok {} (DC{}{}) (0 ms)",
-                domain,
-                effective_dc,
-                if is_media { "m" } else { "" }
-            );
-            (ws, domain)
-        } else {
+        let dial_fresh_flowseal = || async {
             let uplink_lease = crate::cfproxy::try_acquire_uplink_dial()?;
             ldebug!(
                 "SOCKS5 Flowseal Anycast race attempt -> DC{}{}",
@@ -1502,20 +1676,36 @@ pub async fn socks5_acquire_upstream_ws(
             match race_res {
                 Some(r) => {
                     uplink_lease.finish_success();
-                    r
+                    Some(r)
                 }
                 None => {
                     if !cancel_token.is_cancelled() {
                         uplink_lease.finish_failure(expected.network, any_unreachable);
                     }
-                    lwarn!(
-                        "SOCKS5 Flowseal upstream unavailable for DC{}{}; suppressing unproxied TCP fallback",
-                        effective_dc,
-                        if is_media { "m" } else { "" }
-                    );
-                    return None;
+                    None
                 }
             }
+        };
+
+        let warm_opt = slot.try_pop_fresh_any(max_age);
+        let (mut ws, mut winner_domain, from_warm) = if let Some((ws, domain)) = warm_opt {
+            ldebug!(
+                "SOCKS5 Flowseal warm pool ok {} (DC{}{}) (0 ms)",
+                domain,
+                effective_dc,
+                if is_media { "m" } else { "" }
+            );
+            (ws, domain, true)
+        } else {
+            let Some((ws, domain)) = dial_fresh_flowseal().await else {
+                lwarn!(
+                    "SOCKS5 Flowseal upstream unavailable for DC{}{}; suppressing unproxied TCP fallback",
+                    effective_dc,
+                    if is_media { "m" } else { "" }
+                );
+                return None;
+            };
+            (ws, domain, false)
         };
 
         if !crate::generation_guard::is_current(expected) {
@@ -1524,23 +1714,30 @@ pub async fn socks5_acquire_upstream_ws(
             return None;
         }
 
-        if !init.is_empty() {
-            if init.len() >= 64 {
-                // Frame 1: Exactly 64 bytes of Obfuscated2 handshake
-                // In Flowseal Anycast CDN, negative DC is strictly required to route to Media servers.
-                let target_dc = if is_media { -effective_dc } else { effective_dc };
-                let patched_init_head = patch_init_dc(&init[..64], target_dc);
-                if let Err(e) = ws.send(&patched_init_head).await {
-                    let _ = ws.close().await;
-                    lwarn!("SOCKS5 Flowseal first 64-byte handshake write failed: {:?}", e);
+        if let Err(e) = write_flowseal_init(&ws, init, effective_dc, is_media).await {
+            let _ = ws.close().await;
+            if from_warm && crate::generation_guard::is_current(expected) && !cancel_token.is_cancelled() {
+                ldebug!(
+                    "SOCKS5 Flowseal warm socket initial handshake write failed ({:?}); dialing fresh upstream",
+                    e
+                );
+                let Some((fresh_ws, fresh_domain)) = dial_fresh_flowseal().await else {
+                    return None;
+                };
+                if !crate::generation_guard::is_current(expected) {
+                    let _ = fresh_ws.close().await;
                     return None;
                 }
+                if let Err(e2) = write_flowseal_init(&fresh_ws, init, effective_dc, is_media).await {
+                    let _ = fresh_ws.close().await;
+                    lwarn!("SOCKS5 Flowseal retry handshake write failed: {:?}", e2);
+                    return None;
+                }
+                ws = fresh_ws;
+                winner_domain = fresh_domain;
             } else {
-                if let Err(e) = ws.send(init).await {
-                    let _ = ws.close().await;
-                    lwarn!("SOCKS5 Flowseal short payload write failed: {:?}", e);
-                    return None;
-                }
+                lwarn!("SOCKS5 Flowseal initial handshake write failed: {:?}", e);
+                return None;
             }
         }
 
@@ -1820,6 +2017,38 @@ pub async fn bridge_socks5_ws(
     init_head: Option<[u8; 64]>,
     is_flowseal: bool,
 ) {
+    bridge_socks5_ws_isolated(
+        client,
+        ws,
+        dc,
+        is_media,
+        winner_domain,
+        cancel_token,
+        proto,
+        initial_clt_data,
+        init_head,
+        is_flowseal,
+        &STATS,
+        true,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn bridge_socks5_ws_isolated(
+    client: TcpStream,
+    ws: Arc<RawWebSocket>,
+    dc: i32,
+    is_media: bool,
+    winner_domain: &str,
+    cancel_token: CancellationToken,
+    proto: Option<u32>,
+    initial_clt_data: Vec<u8>,
+    init_head: Option<[u8; 64]>,
+    is_flowseal: bool,
+    stats: &Stats,
+    record_global_telemetry: bool,
+) {
     let session_start = Instant::now();
     let total_up = Arc::new(AtomicU64::new(0));
     let total_down = Arc::new(AtomicU64::new(0));
@@ -1864,8 +2093,8 @@ pub async fn bridge_socks5_ws(
         if !initial_clt_data.is_empty() {
             let n = initial_clt_data.len();
             total_up_clone.fetch_add(n as u64, Ordering::Relaxed);
-            STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-            STATS.socks5_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+            stats.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+            stats.socks5_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
             if let (Some(ref mut s), Some(ref mut d), Some(ref mut e)) = (&mut splitter, &mut clt_dec, &mut tg_enc) {
                 let frames = s.process(&initial_clt_data, d, e);
                 if !frames.is_empty() {
@@ -1876,7 +2105,7 @@ pub async fn bridge_socks5_ws(
                     }
                 }
             } else {
-                if let Err(err) = ws_up.send(&initial_clt_data).await {
+                if let Err(err) = ws_up.send_chunked(&initial_clt_data, WS_BRIDGE_CHUNK_SIZE).await {
                     ldebug!("Bridge WS upstream send initial error: {:?}", err);
                     bridge_cancel_up.cancel();
                     return;
@@ -1892,13 +2121,19 @@ pub async fn bridge_socks5_ws(
             let res = waiter_up.wait(c_read.read(&mut buf), &bridge_cancel_up).await;
             match res {
                 Ok(Ok(0)) => {
-                    activity_up.upload_eof();
                     if let (Some(ref mut s), _, Some(ref mut e)) = (&mut splitter, &mut clt_dec, &mut tg_enc) {
                         let tail = s.flush(e);
                         if !tail.is_empty() {
                             let _ = ws_up.send_batch(&tail).await;
                         }
                     }
+                    let _ = crate::bridge::bounded_io(
+                        ws_up.send_close_frame(),
+                        &bridge_cancel_up,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                    activity_up.upload_eof();
                     let mut r = reason_up.lock();
                     if *r == "Normal" {
                         *r = "ClientEof".to_string();
@@ -1929,8 +2164,8 @@ pub async fn bridge_socks5_ws(
                 Ok(Ok(n)) => {
                     activity_up.touch();
                     total_up_clone.fetch_add(n as u64, Ordering::Relaxed);
-                    STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
-                    STATS.socks5_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                    stats.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
+                    stats.socks5_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
 
                     if let (Some(ref mut s), Some(ref mut d), Some(ref mut e)) = (&mut splitter, &mut clt_dec, &mut tg_enc) {
                         s.process_in_place_into(&mut buf[..n], d, e, &mut split_scratch, &mut split_ranges);
@@ -1952,7 +2187,7 @@ pub async fn bridge_socks5_ws(
                     } else {
                         let send_res = tokio::select! {
                             _ = bridge_cancel_up.cancelled() => Err(WsError::Other("cancelled".to_string())),
-                            r = ws_up.send(&buf[..n]) => r,
+                            r = ws_up.send_chunked(&buf[..n], WS_BRIDGE_CHUNK_SIZE) => r,
                         };
                         if let Err(e) = send_res {
                             ldebug!("Bridge WS upstream send error: {:?}", e);
@@ -1965,13 +2200,6 @@ pub async fn bridge_socks5_ws(
                         }
                     }
                 }
-            }
-        }
-
-        if let (Some(ref mut s), _, Some(ref mut e)) = (&mut splitter, &mut clt_dec, &mut tg_enc) {
-            let tail = s.flush(e);
-            if !tail.is_empty() {
-                let _ = ws_up.send_batch(&tail).await;
             }
         }
     };
@@ -2006,12 +2234,12 @@ pub async fn bridge_socks5_ws(
                     let n = data.len();
                     bytes_before_stall = bytes_before_stall.saturating_add(n as u64);
                     total_down_clone.fetch_add(n as u64, Ordering::Relaxed);
-                    STATS.bytes_down.fetch_add(n as i64, Ordering::Relaxed);
-                    STATS.socks5_bytes_down.fetch_add(n as i64, Ordering::Relaxed);
+                    stats.bytes_down.fetch_add(n as i64, Ordering::Relaxed);
+                    stats.socks5_bytes_down.fetch_add(n as i64, Ordering::Relaxed);
 
                     if first_rx && n > 0 {
                         first_rx = false;
-                        if !base_domain.is_empty() {
+                        if record_global_telemetry && !base_domain.is_empty() {
                             crate::balancer::BALANCER.write().record_useful_success(
                                 cur_gen,
                                 dc,
@@ -2082,25 +2310,32 @@ pub async fn bridge_socks5_ws(
             }
         }
 
-        if first_rx && !base_domain.is_empty() {
-            crate::balancer::BALANCER.write().record_failure(
-                cur_gen,
-                dc,
-                is_media,
-                &base_domain,
-            );
-        }
+        if record_global_telemetry {
+            if first_rx && !base_domain.is_empty() {
+                crate::balancer::BALANCER.write().record_failure(
+                    cur_gen,
+                    dc,
+                    is_media,
+                    &base_domain,
+                );
+            }
 
-        let domain = ws_down.recovery_scope().to_string();
-        let tracker_domain = if !base_domain.is_empty() { &base_domain } else { &domain };
-        if bytes_before_stall == 0 && !bridge_cancel_down.is_cancelled() {
-            crate::node_independence::NODE_INDEPENDENCE_TRACKER
-                .write()
-                .record_node_stall(tracker_domain, 0);
-        } else if bytes_before_stall > 0 {
-            crate::node_independence::NODE_INDEPENDENCE_TRACKER
-                .write()
-                .record_node_bytes_transferred(tracker_domain, bytes_before_stall);
+            let domain = ws_down.recovery_scope().to_string();
+            let tracker_domain = if !base_domain.is_empty() { &base_domain } else { &domain };
+            if bytes_before_stall == 0 && !bridge_cancel_down.is_cancelled() {
+                crate::node_independence::NODE_INDEPENDENCE_TRACKER
+                    .write()
+                    .record_node_stall(tracker_domain, 0);
+            } else if bytes_before_stall > 0 {
+                crate::node_independence::NODE_INDEPENDENCE_TRACKER
+                    .write()
+                    .record_node_bytes_transferred(tracker_domain, bytes_before_stall);
+                if !bridge_cancel_down.is_cancelled()
+                    && (8 * 1024..=24 * 1024).contains(&bytes_before_stall)
+                {
+                    crate::autopilot::record_runtime_stall(bytes_before_stall);
+                }
+            }
         }
         let _ =
             bounded_shutdown(&mut c_write, &bridge_cancel_down, Duration::from_secs(2)).await;
